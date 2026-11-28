@@ -49,9 +49,9 @@ jobs:
           flag=""
           if [ "$PROFILE" = release ]; then flag="--release"; fi
           for head in main pr118; do
-            (cd "$RUNNER_TEMP/$head" && cargo test --locked $flag -p liteinst-launch --all-features --lib --test selected_gate --test b3_exec_admission --no-run)
+            (cd "$RUNNER_TEMP/$head" && cargo test --locked $flag -p liteinst-launch --all-features --lib --test b3_exec_admission --no-run)
           done
-      - name: Stress rows 12 and 13 by exact name, heads interleaved
+      - name: Stress the getpid lib test by exact name, heads interleaved
         timeout-minutes: 200
         env:
           PROFILE: ${{ matrix.profile }}
@@ -76,16 +76,10 @@ jobs:
           }
           run_one() {
             head=$1; row=$2; rep=$3
-            if [ "$row" = 13 ]; then
-              target="--test selected_gate"
-              name=selected_interpreter_and_executable_instruction_one_complete_exactly_once
-            else
-              target="--lib"
-              name=linux::remote::dynamic::owner::admission::runtime::ordinary::native_tests::runtime_ordinary_single_step_stops_before_same_page_marker
-            fi
+            name=linux::remote::dynamic::owner::admission::runtime::kernel::native_tests::runtime_kernel_public_getpid_selected_ordinary_exit_preserves_lineage
             out="$RUNNER_TEMP/x-$head-$row-$rep.txt"
             echo "NFF-EXEC head=$head row=$row rep=$rep"
-            (cd "$RUNNER_TEMP/$head" && timeout -k 10 240 cargo test --locked $flag -p liteinst-launch --all-features $target -- --exact "$name") > "$out" 2>&1
+            (cd "$RUNNER_TEMP/$head" && timeout -k 10 240 cargo test --locked --no-fail-fast $flag -p liteinst-launch --all-features --lib -- --exact "$name" --test-threads=1) > "$out" 2>&1
             rc=$?
             cat "$out"
             bash "$classify" "$out" "$rc" "$head" "$row" "$rep"
@@ -94,10 +88,8 @@ jobs:
           pre=$class
           echo "NFF-JOB-PRE profile=$PROFILE class=$pre"
           for rep in $(seq 1 "$NFF_R"); do
-            for row in 13 12; do
-              if [ $((rep % 2)) -eq 1 ]; then order="main pr118"; else order="pr118 main"; fi
-              for head in $order; do run_one "$head" "$row" "$rep"; done
-            done
+            if [ $((rep % 2)) -eq 1 ]; then order="main pr118"; else order="pr118 main"; fi
+            for head in $order; do run_one "$head" gp "$rep"; done
           done
           calib post
           post=$class

@@ -3,13 +3,15 @@
 # run under /usr/bin/bash -e with cargo and timeout stubbed, in four cases:
 # cal, uncal and mix (item 2), and b3fail (lead-014 (c): a failing b3
 # bracket prints a bounded tail of its output).
+# GETPID-STRESS-PLAN-r1: one test (row gp), so 20 executions per case; mix
+# rotates ok, the real site record, a timeout and the real crash-only record.
 # Usage: block-controls.sh CI_YML WORKSPACE WORKDIR
 #   WORKSPACE holds .github/nff/classify.sh and .github/nff/fixtures;
 #   WORKDIR (existing, empty) receives the extracted block and one run
 #   directory per case. Exits 0 only if all four cases match.
 set -uo pipefail
 ci=$1; ws=$2; wd=$3
-step='      - name: Stress rows 12 and 13 by exact name, heads interleaved'
+step='      - name: Stress the getpid lib test by exact name, heads interleaved'
 first=$(grep -n -x -F "$step" "$ci" | cut -d: -f1)
 if [ -z "$first" ]; then echo "NFF-BLOCK-CONTROL ERROR no stress step"; exit 2; fi
 rel=$(sed -n "$first,\$p" "$ci" | grep -n -x -F '        run: |' | head -n 1 | cut -d: -f1)
@@ -51,17 +53,11 @@ cargo() {
   if [ "$NFF_CTL_CASE" != mix ]; then echo "test $name ... ok"; return 0; fi
   k=$(cat "$NFF_CTL_COUNTER")
   echo $((k + 1)) > "$NFF_CTL_COUNTER"
-  case $((k % 3)) in
+  case $((k % 4)) in
     0) echo "test $name ... ok"; return 0 ;;
-    1)
-      if [ "$name" = selected_interpreter_and_executable_instruction_one_complete_exactly_once ]; then
-        cat "$NFF_CTL_FIX/r13-site.txt"
-      else
-        cat "$NFF_CTL_FIX/r12-site.txt"
-      fi
-      return 101
-      ;;
-    *) return 124 ;;
+    1) cat "$NFF_CTL_FIX/gp-crash-site.txt"; return 101 ;;
+    2) return 124 ;;
+    *) cat "$NFF_CTL_FIX/gp-cargo-crash.txt"; return 101 ;;
   esac
 }
 export -f timeout cargo
@@ -74,7 +70,7 @@ run_case() {
   NFF_CTL_CASE=$case NFF_CTL_COUNTER="$dir/counter" NFF_CTL_FIX="$ws/.github/nff/fixtures" PROFILE=debug GITHUB_WORKSPACE="$ws" RUNNER_TEMP="$dir" NFF_R=10 /usr/bin/bash -e "$wd/stress-step.sh" > "$dir/out.txt" 2>&1
   rc=$?
   pre=$(grep -c -E '^NFF-JOB-PRE profile=debug class=[A-Z-]+$' "$dir/out.txt")
-  ex=$(grep -c -E '^NFF-EXEC head=(main|pr118) row=(12|13) rep=([1-9]|10)$' "$dir/out.txt")
+  ex=$(grep -c -E '^NFF-EXEC head=(main|pr118) row=gp rep=([1-9]|10)$' "$dir/out.txt")
   res=$(grep -c -E '^NFF-RESULT verdict=[a-z-]+ ' "$dir/out.txt")
   job=$(grep -o -E '^NFF-JOB profile=debug class=[A-Z-]+' "$dir/out.txt" | sed 's/^NFF-JOB profile=debug class=//')
   got=$(grep -o -E '^NFF-RESULT verdict=[a-z-]+' "$dir/out.txt" | sed 's/^NFF-RESULT verdict=//' | LC_ALL=C sort | uniq -c | tr -s ' \n' ' ' | sed 's/^ //;s/ $//')
@@ -82,12 +78,12 @@ run_case() {
   tw=$(grep -E '^NFF-CAL-TAIL bracket=(pre|post): ' "$dir/out.txt" | wc -L)
   tf=$(grep -m 1 -E '^NFF-CAL-TAIL bracket=pre: ' "$dir/out.txt" | sed 's/^NFF-CAL-TAIL bracket=pre: //')
   got="$job $got tail=$tl width=$tw first=[$tf]"
-  if [ "$rc" -eq 0 ] && [ "$pre" -eq 1 ] && [ "$ex" -eq 40 ] && [ "$res" -eq 40 ] && [ "$got" = "$expect" ]; then v=ok; else v=MISMATCH; fail=1; fi
+  if [ "$rc" -eq 0 ] && [ "$pre" -eq 1 ] && [ "$ex" -eq 20 ] && [ "$res" -eq 20 ] && [ "$got" = "$expect" ]; then v=ok; else v=MISMATCH; fail=1; fi
   echo "NFF-BLOCK-CONTROL $v case=$case rc=$rc jobpre=$pre exec=$ex result=$res got=[$got] expected=[$expect]"
 }
-run_case cal 'CALIBRATED 40 ok tail=0 width=0 first=[]'
-run_case uncal 'UNCALIBRATED-BY-SIGNATURE 40 ok tail=12 width=140 first=[test blocked_exec_resolver_uses_original_deadline_and_owner_cleanup ... FAILED]'
-run_case mix 'CALIBRATED 13 fail-at-site 14 ok 13 timeout tail=0 width=0 first=[]'
-run_case b3fail 'UNCLEAR 40 ok tail=80 width=427 first=[b3fail line 21]'
+run_case cal 'CALIBRATED 20 ok tail=0 width=0 first=[]'
+run_case uncal 'UNCALIBRATED-BY-SIGNATURE 20 ok tail=12 width=140 first=[test blocked_exec_resolver_uses_original_deadline_and_owner_cleanup ... FAILED]'
+run_case mix 'CALIBRATED 5 crash-other 5 fail-at-site 5 ok 5 timeout tail=0 width=0 first=[]'
+run_case b3fail 'UNCLEAR 20 ok tail=80 width=427 first=[b3fail line 21]'
 if [ "$fail" -eq 0 ]; then echo "NFF-BLOCK-CONTROLS result=pass"; else echo "NFF-BLOCK-CONTROLS result=FAIL"; fi
 exit "$fail"

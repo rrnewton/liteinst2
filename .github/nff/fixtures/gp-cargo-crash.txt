@@ -1,0 +1,2 @@
+Caused by:
+  process didn't exit successfully: `/home/runner/work/liteinst2/liteinst2/target/debug/deps/liteinst_launch-f5cf12b8bcdf3eb0` (signal: 6, SIGABRT: process abort signal)

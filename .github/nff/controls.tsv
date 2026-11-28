@@ -8,3 +8,19 @@ r13-ok.txt 0 13 ok
 r13-ok.txt 0 12 absent
 r12-ok.txt 124 12 timeout
 r12-iso-sameline.txt 101 12 fail-at-site
+# GETPID-STRESS-PLAN-r3, row gp (gp-crash-site, gp-crash-public, gp-cargo-crash and gp-ok are real captured records; gp-iso-sameline, gp-reject-msg and gp-reject-thread are derived from gp-crash-site)
+gp-crash-site.txt 101 gp fail-at-site
+gp-crash-site.txt 134 gp fail-at-site
+gp-cargo-crash.txt 101 gp crash-other
+gp-ok.txt 0 gp ok
+gp-ok.txt 101 gp absent
+gp-ok.txt 134 gp crash-other
+gp-ok.txt 124 gp timeout
+gp-ok.txt 137 gp timeout
+r12-ok.txt 0 gp absent
+r12-site.txt 134 gp crash-other
+gp-crash-site.txt 101 12 crash-other
+gp-crash-public.txt 101 gp fail-at-site
+gp-iso-sameline.txt 101 gp fail-at-site
+gp-reject-msg.txt 101 gp crash-other
+gp-reject-thread.txt 101 gp crash-other
