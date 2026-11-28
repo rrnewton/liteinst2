@@ -26,8 +26,10 @@
 //! source PC, the handler runs translated, and the guest
 //! restorer's `rt_sigreturn` resumes in cache.
 //! I1-H H2b also delivers async stops in the common exit of a
-//! RETURN, SYSCALL, NONDET or POLL exit (W1), and during the
-//! single-stepped original cpuid (W3). I1-H H2d delivers an
+//! RETURN, SYSCALL, NONDET or POLL exit (W1), and before the
+//! original cpuid runs (W3). That cpuid is never single-stepped:
+//! it runs with `PTRACE_CONT` to an int3 planted
+//! at its successor (`step_original`). I1-H H2d delivers an
 //! async stop before a stepped syscall enters the kernel (W3s)
 //! when a four-part provenance guard (RIP, every GPR, RFLAGS,
 //! and `orig_rax` still -1) shows the exact pre-step state; the
@@ -790,7 +792,15 @@ fn apply_state(r: &mut libc::user_regs_struct, s: &GuestState) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Generated,
+    /// A single-stepped original instruction. Since `step_original`
+    /// runs to a planted int3, no path single-steps one; the phase and
+    /// its `classify_stop` rules stay unchanged, with their unit tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     OriginalStep,
+    /// An original instruction run with `PTRACE_CONT` to the int3 its
+    /// plant wrote at the instruction's successor.
+    /// It holds the plant's token, so it cannot exist without a plant.
+    OriginalBreakpoint(JitPlantedBreakpoint),
     SyscallEntry,
     SyscallExit,
 }
@@ -801,6 +811,11 @@ enum StopClass {
     ExitTrap,
     /// Proven single-step completion (OriginalStep only).
     StepComplete,
+    /// A breakpoint stop's cause, SIGTRAP with `SI_KERNEL`
+    /// (OriginalBreakpoint only). Not yet a completion:
+    /// `judge_breakpoint_stop` also requires the RIP, `orig_rax`
+    /// and the token.
+    BreakpointTrap,
     /// Proven syscall entry/exit stop (syscall phases only).
     SyscallStop,
     /// The existing asynchronous-code class (`si_code <= 0`):
@@ -923,6 +938,15 @@ fn classify_stop(
                 StopClass::SourceFault
             }
         }
+        // SI_KERNEL only: TRAP_BRKPT is a stepped
+        // SYSCALL's code, and no trap flag is set on this path.
+        Phase::OriginalBreakpoint(_) => {
+            if sig == libc::SIGTRAP && si_code == SI_KERNEL {
+                StopClass::BreakpointTrap
+            } else {
+                StopClass::SourceFault
+            }
+        }
         Phase::SyscallEntry => {
             if sig == libc::SIGTRAP {
                 StopClass::Unexpected // not a syscall-enter stop
@@ -952,6 +976,337 @@ fn w3_guard_holds(got: &GuestState, guard_pc: u64, recorded: &GuestState) -> boo
     };
     let rflags_ok = got.rflags == recorded.rflags;
     rip_ok && gprs_ok && rflags_ok
+}
+
+/// Step by breakpoint for `step_original`: the int3 the jit plants at
+/// a native step's successor. `JitPlantedBreakpoint`'s fields, and so
+/// its constructor, are private to this module: only `plant` makes
+/// one (and, in unit tests only, `fake_for_test`), so a breakpoint
+/// phase without a plant is unrepresentable. The token is `Copy`
+/// (`Phase` is), so it is not move-only; what makes reuse impossible
+/// is its `serial`, stamped by the plant from the engine's counter and
+/// accepted once (`judge_breakpoint_stop`). The text write is a
+/// FOLL_FORCE `/proc/<pid>/mem` write, as `install_remote`'s:
+/// `process_vm_writev` cannot write the r-x page.
+mod planted {
+    use crate::refuse::Refuse;
+    use crate::tracee::{Errno, Tracee};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct JitPlantedBreakpoint {
+        planted_at: u64,
+        saved_word: u64,
+        word_addr: u64,
+        serial: u64,
+    }
+
+    impl JitPlantedBreakpoint {
+        /// The planted int3's address: the step's successor.
+        pub(super) fn planted_at(&self) -> u64 {
+            self.planted_at
+        }
+
+        /// The serial the plant stamped from the engine's counter.
+        pub(super) fn serial(&self) -> u64 {
+            self.serial
+        }
+
+        /// A token no plant made, for the breakpoint classifier's unit
+        /// tests only: nothing is ever written with it.
+        #[cfg(test)]
+        pub(super) fn fake_for_test(planted_at: u64, serial: u64) -> JitPlantedBreakpoint {
+            JitPlantedBreakpoint {
+                planted_at,
+                saved_word: 0,
+                word_addr: planted_at & !7,
+                serial,
+            }
+        }
+    }
+
+    /// Why `plant` made no token.
+    pub(super) enum PlantError {
+        /// Refused by name; the guest text is unchanged, or was put
+        /// back and read back.
+        Refused(Refuse),
+        /// The text may still hold the int3 and could not be put back:
+        /// the caller poisons the executable.
+        Torn(Refuse),
+    }
+
+    fn refuse(operation: &'static str, errno: i32) -> Refuse {
+        Refuse::RemoteSubstrate { operation, errno }
+    }
+
+    /// The successor precondition over one `/proc/<pid>/maps` text: the
+    /// mapping that holds `addr` must be exactly `r-xp` (private,
+    /// readable and executable, not writable). Each failure has its
+    /// own name; a line this cannot parse fails closed.
+    pub(super) fn successor_mapping(maps: &str, addr: u64) -> Result<(), &'static str> {
+        let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+        for line in maps.lines() {
+            let mut fields = line.split_whitespace();
+            let range = fields.next().and_then(|r| r.split_once('-'));
+            let (Some((lo, hi)), Some(perms)) = (range, fields.next()) else {
+                return Err("parse child maps");
+            };
+            let (Some(lo), Some(hi)) = (hex(lo), hex(hi)) else {
+                return Err("parse child maps");
+            };
+            if !(lo..hi).contains(&addr) {
+                continue;
+            }
+            return match perms.as_bytes() {
+                [_, _, _, b's'] => Err("native step successor in shared mapping"),
+                [b'r', b'-', b'x', b'p'] => Ok(()),
+                [_, _, b'x', b'p'] => Err("native step successor mapping not r-xp"),
+                [_, _, _, b'p'] => Err("native step successor page not executable"),
+                _ => Err("parse child maps"),
+            };
+        }
+        Err("native step successor not mapped")
+    }
+
+    /// A FOLL_FORCE write of all of `bytes` at `addr` through
+    /// `/proc/<pid>/mem`; a short write fails with EIO.
+    fn proc_mem_write(pid: i32, addr: u64, bytes: &[u8]) -> Result<(), i32> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{pid}/mem"))
+            .map_err(|e| e.raw_os_error().unwrap_or(0))?;
+        match file.write_at(bytes, addr) {
+            Ok(n) if n == bytes.len() => Ok(()),
+            Ok(_) => Err(libc::EIO),
+            Err(e) => Err(e.raw_os_error().unwrap_or(0)),
+        }
+    }
+
+    fn read_word(t: &(impl Tracee + ?Sized), addr: u64) -> Result<u64, i32> {
+        let mut word = [0u8; 8];
+        t.read_mem(addr, &mut word).map_err(|Errno(errno)| errno)?;
+        Ok(u64::from_le_bytes(word))
+    }
+
+    /// Check the successor mapping, peek the ALIGNED word
+    /// holding `at` (so only an unmapped `at` itself fails the peek,
+    /// never the last bytes of a mapping), patch the byte at `at` to
+    /// 0xCC, write the word, read it back, and return the token stamped
+    /// with `serial`. A failed write or readback puts the saved word
+    /// back before refusing.
+    pub(super) fn plant(
+        t: &(impl Tracee + ?Sized),
+        at: u64,
+        serial: u64,
+    ) -> Result<JitPlantedBreakpoint, PlantError> {
+        let pid = t.pid();
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).map_err(|e| {
+            PlantError::Refused(refuse("read child maps", e.raw_os_error().unwrap_or(0)))
+        })?;
+        successor_mapping(&maps, at).map_err(|op| PlantError::Refused(refuse(op, 0)))?;
+        let word_addr = at & !7;
+        let saved_word = read_word(t, word_addr).map_err(|errno| {
+            PlantError::Refused(refuse("native step successor not mapped", errno))
+        })?;
+        let mut bytes = saved_word.to_le_bytes();
+        bytes[(at - word_addr) as usize] = 0xcc;
+        let patched = u64::from_le_bytes(bytes);
+        let token = JitPlantedBreakpoint {
+            planted_at: at,
+            saved_word,
+            word_addr,
+            serial,
+        };
+        let failed = match proc_mem_write(pid, word_addr, &bytes) {
+            Err(errno) => Some(refuse("native step breakpoint write failed", errno)),
+            Ok(()) if read_word(t, word_addr) != Ok(patched) => {
+                Some(refuse("native step breakpoint readback mismatch", 0))
+            }
+            Ok(()) => None,
+        };
+        match failed {
+            None => Ok(token),
+            Some(r) => Err(match restore(t, &token) {
+                Ok(()) => PlantError::Refused(r),
+                Err(torn) => PlantError::Torn(torn),
+            }),
+        }
+    }
+
+    /// Write the saved word back, then read it back.
+    pub(super) fn restore(
+        t: &(impl Tracee + ?Sized),
+        token: &JitPlantedBreakpoint,
+    ) -> Result<(), Refuse> {
+        proc_mem_write(t.pid(), token.word_addr, &token.saved_word.to_le_bytes())
+            .map_err(|errno| refuse("breakpoint restore failed", errno))?;
+        verify_restored(t, token)
+    }
+
+    /// The readback half of `restore`: the word must equal the saved
+    /// one.
+    pub(super) fn verify_restored(
+        t: &(impl Tracee + ?Sized),
+        token: &JitPlantedBreakpoint,
+    ) -> Result<(), Refuse> {
+        match read_word(t, token.word_addr) {
+            Ok(word) if word == token.saved_word => Ok(()),
+            Ok(_) => Err(refuse("breakpoint restore failed", 0)),
+            Err(errno) => Err(refuse("breakpoint restore failed", errno)),
+        }
+    }
+}
+
+use planted::JitPlantedBreakpoint;
+
+/// One breakpoint-phase stop as `step_original` read it: the wait
+/// status's signal and event, the siginfo `(si_signo, si_code)`, and
+/// the registers.
+#[derive(Clone, Copy)]
+struct BreakpointObs {
+    sig: i32,
+    event: i32,
+    si: Option<(i32, i32)>,
+    regs: libc::user_regs_struct,
+}
+
+/// What a breakpoint-phase stop is judged against: the state
+/// `step_original` wrote (its `rip` is the instruction); the successor
+/// the caller's own nondet term names (`exit_src + term.len`, never
+/// the plant helper's address); and the W3 guard's comparands, which
+/// only `perturb_w3_guard` moves off that state.
+#[derive(Clone, Copy)]
+struct PreStep {
+    state: GuestState,
+    successor: u64,
+    guard_pc: u64,
+    guard_state: GuestState,
+}
+
+/// What `step_original` does with one breakpoint-phase stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BreakpointStop {
+    /// Every check passed and the token's serial is now consumed; the
+    /// instruction retired.
+    Completed,
+    /// A stop at the instruction with the pre-step state; it did not
+    /// run. The class (`Async`, `KernelAsync` or
+    /// `SourceFault`) whose existing handling applies.
+    NotExecuted(StopClass),
+    /// Every other stop: a named refusal.
+    Refused(&'static str),
+}
+
+/// The breakpoint-phase acceptance, judged before the rewind. A
+/// completion needs all of: SIGTRAP with `SI_KERNEL` (`classify_stop`);
+/// the token planted at `pre.successor`; the token's serial equal to
+/// `serial`, the next one
+/// expected; RIP at the successor plus one (the RIP check on the trap
+/// address minus one); and `orig_rax` -1. Accepting consumes the
+/// serial (`serial` moves past it), so the same token presented again
+/// refuses as "breakpoint token already consumed". Every other stop is
+/// classified by its RIP: at the instruction with the pre-step state,
+/// not executed; at the successor, retired then interrupted; at the
+/// trap address, an unexpected siginfo; anywhere else, its class's
+/// refusal.
+fn judge_breakpoint_stop(
+    serial: &core::cell::Cell<u64>,
+    token: JitPlantedBreakpoint,
+    obs: &BreakpointObs,
+    pre: &PreStep,
+) -> BreakpointStop {
+    let phase = Phase::OriginalBreakpoint(token);
+    let class = classify_stop(phase, obs.sig, obs.event, obs.si, false);
+    let at = token.planted_at();
+    let rip = obs.regs.rip;
+    let got = regs_to_state(&obs.regs);
+    let by_rip = |other: &'static str| {
+        BreakpointStop::Refused(if rip == at {
+            "native step interrupted after retirement"
+        } else if rip == at.wrapping_add(1) {
+            "breakpoint stop with unexpected siginfo"
+        } else {
+            other
+        })
+    };
+    match class {
+        StopClass::BreakpointTrap => {
+            if at != pre.successor {
+                BreakpointStop::Refused("original step: breakpoint token not at the successor")
+            } else if token.serial() < serial.get() {
+                BreakpointStop::Refused("breakpoint token already consumed")
+            } else if token.serial() != serial.get() {
+                BreakpointStop::Refused("breakpoint token serial not expected")
+            } else if rip != at.wrapping_add(1) {
+                BreakpointStop::Refused("original step: rip not at successor")
+            } else if obs.regs.orig_rax != u64::MAX {
+                BreakpointStop::Refused("breakpoint stop: orig_rax not -1")
+            } else {
+                serial.set(serial.get() + 1);
+                BreakpointStop::Completed
+            }
+        }
+        StopClass::Async | StopClass::KernelAsync => {
+            if w3_guard_holds(&got, pre.guard_pc, &pre.guard_state) {
+                BreakpointStop::NotExecuted(class)
+            } else {
+                by_rip("original step: signal stop not at the pre-step state")
+            }
+        }
+        StopClass::SourceFault => {
+            if w3_guard_holds(&got, pre.state.rip, &pre.state) {
+                BreakpointStop::NotExecuted(class)
+            } else {
+                by_rip("unexpected original-step stop provenance")
+            }
+        }
+        _ => BreakpointStop::Refused("unexpected original-step stop provenance"),
+    }
+}
+
+/// Restores a planted breakpoint on every exit path of `step_original`:
+/// `finish` before the stop is acted on, and
+/// `Drop` on an early return or an unwind. A failed restore poisons the
+/// executable, so the guest is never resumed on a torn text.
+struct BreakpointScope<'a> {
+    exe: &'a RemoteExecutable,
+    token: JitPlantedBreakpoint,
+    armed: bool,
+}
+
+impl BreakpointScope<'_> {
+    /// Restore and read back, once; a failure poisons the executable
+    /// and refuses as "breakpoint restore failed".
+    fn finish(&mut self) -> Result<(), RunError> {
+        self.armed = false;
+        #[cfg(feature = "test-seams")]
+        let restored = if self.exe.skip_breakpoint_restore {
+            planted::verify_restored(&self.exe.guard.tracee, &self.token)
+        } else {
+            planted::restore(&self.exe.guard.tracee, &self.token)
+        };
+        #[cfg(not(feature = "test-seams"))]
+        let restored = planted::restore(&self.exe.guard.tracee, &self.token);
+        restored.map_err(|r| {
+            self.exe.poisoned.set(true);
+            RunError::from(r)
+        })
+    }
+
+    /// The guest ended at this stop and the wait reaped it. It is
+    /// single-threaded (thread creation is refused), so the planted
+    /// text went with its only task: nothing is left to restore.
+    fn reaped(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BreakpointScope<'_> {
+    fn drop(&mut self) {
+        if self.armed && planted::restore(&self.exe.guard.tracee, &self.token).is_err() {
+            self.exe.poisoned.set(true);
+        }
+    }
 }
 
 /// Resume entry for an asynchronous stop at generated PC
@@ -1390,6 +1745,23 @@ pub struct RemoteExecutable {
     /// started (witness W2; see `single_steps_for_test`).
     #[cfg(feature = "test-seams")]
     single_steps: core::cell::Cell<u64>,
+    /// Original instructions run to a planted int3 and accepted
+    /// (`step_original`) since the last budget run
+    /// started (witness W2; see `breakpoint_steps_for_test`).
+    #[cfg(feature = "test-seams")]
+    breakpoint_steps: core::cell::Cell<u64>,
+    /// The serial the next accepted breakpoint token must carry: the
+    /// plant stamps it on the token, and an accepted stop moves it on,
+    /// so a token is accepted at most once (`judge_breakpoint_stop`).
+    expected_breakpoint_serial: core::cell::Cell<u64>,
+    /// Test seam, inert unless set: see
+    /// `set_breakpoint_rip_offset_for_test`.
+    #[cfg(feature = "test-seams")]
+    breakpoint_rip_offset: Option<u64>,
+    /// Test seam, inert unless set: see
+    /// `set_skip_breakpoint_restore_for_test`.
+    #[cfg(feature = "test-seams")]
+    skip_breakpoint_restore: bool,
     /// The admitted region and entry, kept for P1b.1 closure
     /// retranslation (`None` until prepared).
     region: Option<RegionFacts>,
@@ -1653,6 +2025,13 @@ impl RemoteExecutable {
             budget_run: None,
             #[cfg(feature = "test-seams")]
             single_steps: core::cell::Cell::new(0),
+            #[cfg(feature = "test-seams")]
+            breakpoint_steps: core::cell::Cell::new(0),
+            expected_breakpoint_serial: core::cell::Cell::new(0),
+            #[cfg(feature = "test-seams")]
+            breakpoint_rip_offset: None,
+            #[cfg(feature = "test-seams")]
+            skip_breakpoint_restore: false,
             region: None,
             entry: 0,
             roots: BTreeSet::new(),
@@ -2250,6 +2629,34 @@ impl RemoteExecutable {
     #[doc(hidden)]
     pub fn set_kgen_seam_for_test(&mut self, seam: Option<(i32, u32)>) {
         self.kgen_seam.set(seam);
+    }
+
+    /// Test seam (H3k): the kgen seam as it stands
+    /// now, `(code, skip)`, or `None` once it fired (or if never set).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn kgen_seam_for_test(&self) -> Option<(i32, u32)> {
+        self.kgen_seam.get()
+    }
+
+    /// Test seam: add `offset` to the RIP that
+    /// `step_original`'s breakpoint acceptance reads, a comparand only
+    /// (the child's registers are never changed), so its RIP check
+    /// refuses by name on a real stop. Inert (`None`) by default.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn set_breakpoint_rip_offset_for_test(&mut self, offset: Option<u64>) {
+        self.breakpoint_rip_offset = offset;
+    }
+
+    /// Test seam: the mutation that skips the
+    /// planted byte's restore write after a breakpoint step (the
+    /// readback still runs), so the readback's refusal and the poison
+    /// show on a real stop. Inert (`false`) by default.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn set_skip_breakpoint_restore_for_test(&mut self, skip: bool) {
+        self.skip_breakpoint_restore = skip;
     }
 
     /// The siginfo of an ordinary signal-delivery stop (see
@@ -2990,6 +3397,16 @@ impl RemoteExecutable {
         self.single_steps.get()
     }
 
+    /// Test seam: original instructions run to a planted int3 and
+    /// accepted since the last [`RemoteExecutable::run_budgeted`]
+    /// started (the other half of the sum W2 judges: single-steps plus
+    /// these).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn breakpoint_steps_for_test(&self) -> u64 {
+        self.breakpoint_steps.get()
+    }
+
     /// The remote mirror of `Executable::run_budgeted`: run until
     /// exactly `target` RCBs are credited (`Landed`), a named
     /// handoff at a syscall or nondet exit or a refused indirect
@@ -3011,6 +3428,7 @@ impl RemoteExecutable {
             .into());
         }
         self.single_steps.set(0);
+        self.breakpoint_steps.set(0);
         self.budget_run = Some(BudgetRun::new(target));
         let r = self.run(state, return_sentinel);
         let run = self.budget_run.take().unwrap_or_default();
@@ -3545,11 +3963,15 @@ impl RemoteExecutable {
         .into()
     }
 
-    /// Single-step one original instruction at `pc` in the child
-    /// (nondet pass-through). Returns the resulting guest state,
-    /// or `OrigStep::Interrupted` when the kernel presented an
-    /// asynchronous signal-delivery stop before the instruction
-    /// ran (I1-H H2b, W3).
+    /// Run one original instruction at `pc` in the child (nondet
+    /// pass-through) with `PTRACE_CONT` to an int3
+    /// planted at its successor `pc + len`, never by single-step:
+    /// some hypervisors lose the single-step trap of an intercepted
+    /// CPUID. `len` is the length of the caller's own nondet term at
+    /// `pc`. Returns the resulting guest state, or
+    /// `OrigStep::Interrupted` when the kernel presented an
+    /// asynchronous signal-delivery stop before the instruction ran
+    /// (I1-H H2b, W3).
     ///
     /// Provenance guard for `Interrupted`, all three of:
     /// (g1) the stop's RIP is `pc`; (g2) every GPR equals the
@@ -3559,11 +3981,19 @@ impl RemoteExecutable {
     /// registers (I1-H H2 note c). There is no TF exception:
     /// the kernel's `get_flags` hides a ptrace-forced TF, so a
     /// TF difference is the guest's own and refuses by name.
-    /// Any other asynchronous stop is that named refusal.
+    ///
+    /// Every stop is judged by `judge_breakpoint_stop`: only SIGTRAP
+    /// with `SI_KERNEL` at `pc + len + 1`, `orig_rax` -1 and the live
+    /// token completes, and then RIP is set to `pc + len` and read
+    /// back; any other stop that is not the guarded pre-step stop
+    /// refuses by name. The planted byte is restored, and read back,
+    /// before any stop is acted on (`BreakpointScope`); a failed
+    /// restore poisons the executable.
     fn step_original(
         &self,
         mut state: GuestState,
         pc: u64,
+        len: usize,
         data: &JitData,
     ) -> Result<OrigStep, RunError> {
         state.rip = pc;
@@ -3573,6 +4003,28 @@ impl RemoteExecutable {
         let (guard_pc, recorded) = self.perturb_w3_guard(pc, recorded);
         #[cfg(not(feature = "test-seams"))]
         let guard_pc = pc;
+        let pre = PreStep {
+            state,
+            successor: pc.wrapping_add(len as u64),
+            guard_pc,
+            guard_state: recorded,
+        };
+        let serial = self.expected_breakpoint_serial.get();
+        let token = match planted::plant(&self.guard.tracee, pre.successor, serial) {
+            Ok(token) => token,
+            Err(planted::PlantError::Refused(r)) => return Err(r.into()),
+            Err(planted::PlantError::Torn(r)) => {
+                self.poisoned.set(true);
+                return Err(r.into());
+            }
+        };
+        let mut scope = BreakpointScope {
+            exe: self,
+            token,
+            armed: true,
+        };
+        // The pre-original-step signal still lands before the resume,
+        // so its stop is the guarded pre-step stop.
         #[cfg(feature = "test-seams")]
         if let Some(sig) = self.take_step_plan_signal(StepKind::Cpuid) {
             // SAFETY: signalling this tracer's own traced child.
@@ -3580,14 +4032,10 @@ impl RemoteExecutable {
                 return Err(remote_err("test pre-original-step signal").into());
             }
         }
-        #[cfg(feature = "test-seams")]
-        self.single_steps.set(self.single_steps.get() + 1);
-        self.guard
-            .tracee
-            .single_step(0)
-            .map_err(seam_err("PTRACE_SINGLESTEP"))?;
+        self.guard.tracee.cont(0).map_err(seam_err("PTRACE_CONT"))?;
         let status = wait_stop(&self.guard.tracee)?;
         if !libc::WIFSTOPPED(status) {
+            scope.reaped();
             return Err(Refuse::RemoteSubstrate {
                 operation: "remote guest ended during step",
                 errno: 0,
@@ -3601,55 +4049,47 @@ impl RemoteExecutable {
         let si = stop_siginfo(&self.guard.tracee, sig);
         #[cfg(feature = "test-seams")]
         self.note_siginfo(SeenSite::OriginalStep, status);
-        match classify_stop(
-            Phase::OriginalStep,
+        #[cfg_attr(not(feature = "test-seams"), allow(unused_mut))]
+        let mut obs = BreakpointObs {
             sig,
-            status >> 16,
-            si.map(|(signo, code, _)| (signo, code)),
-            false,
-        ) {
-            StopClass::StepComplete => {
+            event: status >> 16,
+            si: si.map(|(signo, code, _)| (signo, code)),
+            regs,
+        };
+        // The RIP-offset seam moves the judged comparand only.
+        #[cfg(feature = "test-seams")]
+        if let Some(offset) = self.breakpoint_rip_offset {
+            obs.regs.rip = obs.regs.rip.wrapping_add(offset);
+        }
+        let verdict = judge_breakpoint_stop(&self.expected_breakpoint_serial, token, &obs, &pre);
+        scope.finish()?;
+        match verdict {
+            BreakpointStop::Completed => {
+                let mut rewound = regs;
+                rewound.rip = pre.successor;
+                set_regs(&self.guard.tracee, &rewound)?;
+                let back = get_regs(&self.guard.tracee)?;
+                if back.rip != pre.successor {
+                    return Err(self.unexpected_stop("original step: rip not at successor"));
+                }
                 #[cfg(feature = "test-seams")]
-                self.step_plan_progress(StepKind::Cpuid);
-                Ok(OrigStep::Done(regs_to_state(&regs)))
-            }
-            StopClass::Async => {
-                if w3_guard_holds(&regs_to_state(&regs), guard_pc, &recorded) {
-                    Ok(OrigStep::Interrupted {
-                        sig,
-                        addr: si.map_or(0, |s| s.2),
-                    })
-                } else {
-                    Err(self
-                        .unexpected_stop("original step: signal stop not at the pre-step state"))
+                {
+                    self.breakpoint_steps.set(self.breakpoint_steps.get() + 1);
+                    self.step_plan_progress(StepKind::Cpuid);
                 }
+                Ok(OrigStep::Done(regs_to_state(&back)))
             }
-            // The same guard; the signal is never delivered, so it
-            // stops as an asynchronous fault at the cpuid.
-            StopClass::KernelAsync => {
-                if w3_guard_holds(&regs_to_state(&regs), guard_pc, &recorded) {
-                    Err(RunError::Fault(Box::new(self.source_fault(
-                        StopClass::KernelAsync,
-                        sig,
-                        si.map_or(0, |s| s.2),
-                        pc,
-                        &regs,
-                        data,
-                    ))))
-                } else {
-                    Err(self
-                        .unexpected_stop("original step: signal stop not at the pre-step state"))
-                }
-            }
-            StopClass::SourceFault => Err(RunError::Fault(Box::new(self.source_fault(
-                StopClass::SourceFault,
+            BreakpointStop::NotExecuted(StopClass::Async) => Ok(OrigStep::Interrupted {
                 sig,
-                si.map_or(0, |s| s.2),
-                pc,
-                &regs,
-                data,
-            )))),
-            _ => Err(self.unexpected_stop("unexpected original-step stop provenance")),
+                addr: si.map_or(0, |s| s.2),
+            }),
+            // The same guard for a kernel-async stop: the signal is never
+            // delivered, so it stops as an asynchronous fault at the
+            // cpuid. A fault there is the guest's own (SourceFault).
+            BreakpointStop::NotExecuted(class) => Err(RunError::Fault(Box::new(
+                self.source_fault(class, sig, si.map_or(0, |s| s.2), pc, &regs, data),
+            ))),
+            BreakpointStop::Refused(operation) => Err(self.unexpected_stop(operation)),
         }
     }
 
@@ -4884,26 +5324,28 @@ impl RemoteExecutable {
                 }
                 exit_kind::NONDET => {
                     state.rip = data.exit_src;
+                    // The term's own decoded length gives the successor
+                    // the breakpoint step must stop at.
                     let kind = t.blocks.values().find_map(|b| match &b.term {
                         Some(term) if term.pc == data.exit_src => match term.class {
-                            InsnClass::Nondet(k) => Some(k),
+                            InsnClass::Nondet(k) => Some((k, term.len)),
                             _ => None,
                         },
                         _ => None,
                     });
-                    if kind != Some(NondetKind::Cpuid) {
+                    let Some((NondetKind::Cpuid, term_len)) = kind else {
                         return Err(Refuse::NoHandler {
                             src_pc: data.exit_src,
                         }
                         .into());
-                    }
+                    };
                     let d = active.len();
                     if step_retries.len() <= d {
                         step_retries.resize(d + 1, 0);
                     }
                     #[cfg(feature = "test-seams")]
                     self.seam_depth.set(d);
-                    match self.step_original(state, data.exit_src, &data)? {
+                    match self.step_original(state, data.exit_src, term_len, &data)? {
                         OrigStep::Done(stepped) => {
                             state = stepped;
                             tot_instructions += 1;
@@ -5032,6 +5474,10 @@ impl RemoteExecutable {
             rcb_budget: false,
             budget_run: None,
             single_steps: core::cell::Cell::new(0),
+            breakpoint_steps: core::cell::Cell::new(0),
+            expected_breakpoint_serial: core::cell::Cell::new(0),
+            breakpoint_rip_offset: None,
+            skip_breakpoint_restore: false,
             region: None,
             entry: 0,
             roots: BTreeSet::new(),
@@ -5589,5 +6035,297 @@ mod tests {
         for rax in [0u64, 1, 5, (-9i64) as u64, (-4i64) as u64, (-11i64) as u64] {
             assert!(!is_syscall_restart(rax), "rax {rax:#x}");
         }
+    }
+
+    // Unit controls for the breakpoint phase
+    // (`judge_breakpoint_stop`), on fabricated stops and tokens.
+
+    /// A cpuid (2 bytes) at `BP_PC`, its int3 at `BP_AT`.
+    const BP_PC: u64 = 0x10_0005;
+    const BP_AT: u64 = BP_PC + 2;
+
+    /// The pre-step comparands for the cpuid at `BP_PC`.
+    fn bp_pre() -> PreStep {
+        let state = GuestState {
+            rsp: 0x7000,
+            rflags: 0x202,
+            rip: BP_PC,
+            ..GuestState::default()
+        };
+        PreStep {
+            state,
+            successor: BP_AT,
+            guard_pc: BP_PC,
+            guard_state: state,
+        }
+    }
+
+    /// A stop with the pre-step registers, then `rip` and `orig_rax`.
+    fn bp_obs(sig: i32, code: i32, rip: u64, orig_rax: u64) -> BreakpointObs {
+        // SAFETY: user_regs_struct holds only integers; all-zero is valid.
+        let mut regs: libc::user_regs_struct = unsafe { core::mem::zeroed() };
+        apply_state(&mut regs, &bp_pre().state);
+        regs.rip = rip;
+        regs.orig_rax = orig_rax;
+        BreakpointObs {
+            sig,
+            event: 0,
+            si: Some((sig, code)),
+            regs,
+        }
+    }
+
+    /// The int3's own stop for a token at `BP_AT`.
+    fn bp_good() -> BreakpointObs {
+        bp_obs(libc::SIGTRAP, SI_KERNEL, BP_AT + 1, u64::MAX)
+    }
+
+    /// Judge `obs` for a fresh token planted at `at`, serial 0.
+    fn bp_judge(at: u64, obs: &BreakpointObs) -> BreakpointStop {
+        let serial = core::cell::Cell::new(0);
+        let token = JitPlantedBreakpoint::fake_for_test(at, 0);
+        judge_breakpoint_stop(&serial, token, obs, &bp_pre())
+    }
+
+    /// Judge one fabricated stop for a fresh token at `at`, serial 0.
+    fn bp_case(at: u64, sig: i32, code: i32, rip: u64, orig_rax: u64) -> BreakpointStop {
+        bp_judge(at, &bp_obs(sig, code, rip, orig_rax))
+    }
+
+    fn bp_refused(operation: &'static str) -> BreakpointStop {
+        BreakpointStop::Refused(operation)
+    }
+
+    /// The breakpoint phase accepts only the planted int3's
+    /// own stop. `classify_stop` gives the new phase SI_KERNEL only (the
+    /// `OriginalStep` rows above are unchanged). Each violating case is
+    /// refused by name, paired with the passing case: (a) TRAP_BRKPT,
+    /// (b) TRAP_TRACE, (c) RIP at the planted address, not one past it,
+    /// (d) `orig_rax` not -1, (e) a token planted for another address.
+    #[test]
+    fn breakpoint_phase_accepts_only_the_planted_trap() {
+        let token = JitPlantedBreakpoint::fake_for_test(BP_AT, 0);
+        let phase = Phase::OriginalBreakpoint(token);
+        let sigtrap = |code: i32| class(phase, libc::SIGTRAP, Some((libc::SIGTRAP, code)), false);
+        assert_eq!(sigtrap(SI_KERNEL), StopClass::BreakpointTrap);
+        assert_eq!(sigtrap(TRAP_BRKPT), StopClass::SourceFault);
+        assert_eq!(sigtrap(TRAP_TRACE), StopClass::SourceFault);
+        assert_eq!(sigtrap(0), StopClass::Async);
+        let t = libc::SIGTRAP;
+        assert_eq!(
+            bp_case(BP_AT, t, SI_KERNEL, BP_AT + 1, u64::MAX),
+            BreakpointStop::Completed,
+            "the passing case"
+        );
+        assert_eq!(
+            bp_case(BP_AT, t, TRAP_BRKPT, BP_AT + 1, u64::MAX),
+            bp_refused("breakpoint stop with unexpected siginfo"),
+            "(a) TRAP_BRKPT instead of SI_KERNEL"
+        );
+        assert_eq!(
+            bp_case(BP_AT, t, TRAP_TRACE, BP_AT + 1, u64::MAX),
+            bp_refused("breakpoint stop with unexpected siginfo"),
+            "(b) TRAP_TRACE"
+        );
+        assert_eq!(
+            bp_case(BP_AT, t, SI_KERNEL, BP_AT, u64::MAX),
+            bp_refused("original step: rip not at successor"),
+            "(c) RIP at the planted address"
+        );
+        assert_eq!(
+            bp_case(BP_AT, t, SI_KERNEL, BP_AT + 1, 0),
+            bp_refused("breakpoint stop: orig_rax not -1"),
+            "(d) orig_rax not -1"
+        );
+        let other = BP_AT + 0x10;
+        assert_eq!(
+            bp_case(other, t, SI_KERNEL, other + 1, u64::MAX),
+            bp_refused("original step: breakpoint token not at the successor"),
+            "(e) a token planted for another address, stopped at its own trap address"
+        );
+    }
+
+    /// `step_original`'s RIP check. An int3 stop at the
+    /// planted address plus two, or at the planted address itself, is
+    /// refused by name; plus one passes.
+    #[test]
+    fn breakpoint_phase_refuses_a_wrong_rip() {
+        let t = libc::SIGTRAP;
+        for rip in [BP_AT + 2, BP_AT] {
+            assert_eq!(
+                bp_case(BP_AT, t, SI_KERNEL, rip, u64::MAX),
+                bp_refused("original step: rip not at successor"),
+                "an int3 stop at {rip:#x}"
+            );
+        }
+        assert_eq!(
+            bp_case(BP_AT, t, SI_KERNEL, BP_AT + 1, u64::MAX),
+            BreakpointStop::Completed
+        );
+    }
+
+    /// Acceptance consumes the token's serial. A
+    /// refused stop consumes nothing; the first accepting stop completes
+    /// and moves the expected serial on; the same token value presented
+    /// again, with a second fabricated accepting stop, is refused as
+    /// already consumed; a serial ahead of the expected one is refused.
+    #[test]
+    fn breakpoint_token_is_accepted_once() {
+        let serial = core::cell::Cell::new(7);
+        let token = JitPlantedBreakpoint::fake_for_test(BP_AT, 7);
+        let pre = bp_pre();
+        let wrong = bp_obs(libc::SIGTRAP, SI_KERNEL, BP_AT + 2, u64::MAX);
+        assert_eq!(
+            judge_breakpoint_stop(&serial, token, &wrong, &pre),
+            bp_refused("original step: rip not at successor")
+        );
+        assert_eq!(serial.get(), 7, "a refused stop consumes nothing");
+        assert_eq!(
+            judge_breakpoint_stop(&serial, token, &bp_good(), &pre),
+            BreakpointStop::Completed,
+            "the first acceptance"
+        );
+        assert_eq!(serial.get(), 8, "acceptance consumed the serial");
+        assert_eq!(
+            judge_breakpoint_stop(&serial, token, &bp_good(), &pre),
+            bp_refused("breakpoint token already consumed"),
+            "the replayed token"
+        );
+        assert_eq!(serial.get(), 8);
+        let ahead = JitPlantedBreakpoint::fake_for_test(BP_AT, 9);
+        assert_eq!(
+            judge_breakpoint_stop(&serial, ahead, &bp_good(), &pre),
+            bp_refused("breakpoint token serial not expected")
+        );
+    }
+
+    /// Every other breakpoint-phase stop by its RIP, one control
+    /// each. (a) At the instruction with the pre-step state, an
+    /// asynchronous, kernel-asynchronous or fault stop did not run it
+    /// (the existing handling); with another register image it is
+    /// refused. (b) At the successor: retired, then interrupted. (c) At
+    /// the trap address with a siginfo that is not the int3's (a
+    /// coalesced user SIGTRAP). (d) Anywhere else. A stop with a ptrace
+    /// event is refused too.
+    #[test]
+    fn breakpoint_phase_classifies_every_other_stop_by_rip() {
+        let usr1 = libc::SIGUSR1;
+        for (sig, code, want) in [
+            (usr1, 0, StopClass::Async),
+            (libc::SIGALRM, SI_KERNEL, StopClass::KernelAsync),
+            (libc::SIGSEGV, 1, StopClass::SourceFault),
+        ] {
+            assert_eq!(
+                bp_case(BP_AT, sig, code, BP_PC, u64::MAX),
+                BreakpointStop::NotExecuted(want),
+                "(a) signal {sig} code {code} before the instruction ran"
+            );
+        }
+        let mut moved = bp_obs(usr1, 0, BP_PC, u64::MAX);
+        moved.regs.rbx ^= 1;
+        assert_eq!(
+            bp_judge(BP_AT, &moved),
+            bp_refused("original step: signal stop not at the pre-step state"),
+            "(a) needs the pre-step state"
+        );
+        assert_eq!(
+            bp_case(BP_AT, usr1, 0, BP_AT, u64::MAX),
+            bp_refused("native step interrupted after retirement"),
+            "(b) at the successor"
+        );
+        assert_eq!(
+            bp_case(BP_AT, libc::SIGTRAP, 0, BP_AT + 1, u64::MAX),
+            bp_refused("breakpoint stop with unexpected siginfo"),
+            "(c) a user SIGTRAP at the trap address"
+        );
+        assert_eq!(
+            bp_case(BP_AT, usr1, 0, BP_AT + 9, u64::MAX),
+            bp_refused("original step: signal stop not at the pre-step state"),
+            "(d) an asynchronous stop anywhere else"
+        );
+        assert_eq!(
+            bp_case(BP_AT, libc::SIGSEGV, 1, 0, u64::MAX),
+            bp_refused("unexpected original-step stop provenance"),
+            "(d) a fault anywhere else"
+        );
+        let mut event = bp_good();
+        event.event = 1;
+        assert_eq!(
+            bp_judge(BP_AT, &event),
+            bp_refused("unexpected original-step stop provenance"),
+            "a ptrace event"
+        );
+    }
+
+    /// Unit level: each W3 guard perturbation (the comparand PC, a
+    /// GPR, RFLAGS) reaches the pre-step stop's guard, which then
+    /// refuses, and never the breakpoint acceptance.
+    #[test]
+    fn w3_perturbation_never_reaches_breakpoint_acceptance() {
+        let early = bp_obs(libc::SIGUSR1, 0, BP_PC, u64::MAX);
+        for perturb in 0..3 {
+            let mut pre = bp_pre();
+            match perturb {
+                0 => pre.guard_pc ^= 1,
+                1 => pre.guard_state.rbx ^= 1,
+                _ => pre.guard_state.rflags ^= 1,
+            }
+            let serial = core::cell::Cell::new(0);
+            let token = JitPlantedBreakpoint::fake_for_test(BP_AT, 0);
+            assert_eq!(
+                judge_breakpoint_stop(&serial, token, &early, &pre),
+                bp_refused("original step: signal stop not at the pre-step state"),
+                "perturbation {perturb}: the guard refuses the pre-step stop"
+            );
+            assert_eq!(
+                judge_breakpoint_stop(&serial, token, &bp_good(), &pre),
+                BreakpointStop::Completed,
+                "perturbation {perturb}: the int3's own stop is accepted"
+            );
+        }
+    }
+
+    /// Unit level: the jit's successor mapping check (the oracle has
+    /// its own copy, with the same names). A cpuid in the last two
+    /// bytes of an r-x page has its successor at the page end, where
+    /// nothing is mapped, and the aligned word holding it starts there.
+    /// Only an exact `r-xp` mapping is accepted: a writable or an
+    /// unreadable executable successor is refused by name.
+    #[test]
+    fn successor_mapping_names_each_refusal() {
+        let maps = "7f0000000000-7f0000001000 r-xp 00000000 00:00 0\n\
+                    7f0000002000-7f0000003000 r-xs 00000000 00:05 12 /dev/zero\n\
+                    7f0000003000-7f0000004000 rw-p 00000000 00:00 0\n\
+                    7f0000004000-7f0000005000 rwxp 00000000 00:00 0\n\
+                    7f0000005000-7f0000006000 --xp 00000000 00:00 0\n";
+        assert_eq!(planted::successor_mapping(maps, 0x7f00_0000_0ffe), Ok(()));
+        assert_eq!(
+            planted::successor_mapping(maps, 0x7f00_0000_1000),
+            Err("native step successor not mapped"),
+            "a cpuid in the last two bytes of the r-x page"
+        );
+        assert_eq!(
+            planted::successor_mapping(maps, 0x7f00_0000_2008),
+            Err("native step successor in shared mapping")
+        );
+        assert_eq!(
+            planted::successor_mapping(maps, 0x7f00_0000_3008),
+            Err("native step successor page not executable")
+        );
+        assert_eq!(
+            planted::successor_mapping(maps, 0x7f00_0000_4008),
+            Err("native step successor mapping not r-xp"),
+            "a writable executable successor"
+        );
+        assert_eq!(
+            planted::successor_mapping(maps, 0x7f00_0000_5008),
+            Err("native step successor mapping not r-xp"),
+            "an unreadable executable successor"
+        );
+        assert_eq!(
+            planted::successor_mapping("x\n", 0x1000),
+            Err("parse child maps")
+        );
+        assert_eq!(0x7f00_0000_1000_u64 & !7, 0x7f00_0000_1000);
     }
 }

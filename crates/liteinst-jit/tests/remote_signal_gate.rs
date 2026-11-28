@@ -411,6 +411,12 @@ struct TArrival {
     usr2_action: GuestAction,
     /// The child's pending signals after the run (`SigPnd | ShdPnd`).
     pending: u64,
+    /// The engine's single-step and breakpoint-step counters after the
+    /// run (the two halves of the sum W2 judges).
+    single_steps: u64,
+    breakpoint_steps: u64,
+    /// The kgen seam as it stands after the run.
+    kgen_after: Option<(i32, u32)>,
 }
 
 /// Knobs for one translated run.
@@ -518,6 +524,9 @@ fn run_translated(gx: &Gx, k: Knobs) -> TArrival {
     drop(deadline);
     let report = remote.arrival_report_for_test();
     let debug_regs = remote.debug_regs_for_test();
+    let single_steps = remote.single_steps_for_test();
+    let breakpoint_steps = remote.breakpoint_steps_for_test();
+    let kgen_after = remote.kgen_seam_for_test();
     let pid = remote.child_pid_for_test();
     let usr2_action = remote.registry().action(libc::SIGUSR2);
     // u64::MAX when the child's status cannot be read (no claim).
@@ -545,6 +554,9 @@ fn run_translated(gx: &Gx, k: Knobs) -> TArrival {
         block_starts,
         usr2_action,
         pending,
+        single_steps,
+        breakpoint_steps,
+        kgen_after,
     }
 }
 
@@ -1624,6 +1636,99 @@ fn w3_provenance_guard_refuses_by_name() {
         1,
         "W3 guard: handler ran once"
     );
+}
+
+/// Seam interplay with the breakpoint step. The cpuid runs to a planted int3,
+/// never by single-step. The pre-original-step signal and the W3 guard
+/// perturbation still act at the cpuid's pre-execution point, before
+/// its `PTRACE_CONT`: the signal's stop is the guarded pre-step stop
+/// and is delivered, and a perturbed guard refuses it by name. Neither
+/// reaches the breakpoint acceptance or the `breakpoint_steps` count:
+/// only a completed attempt counts, and with no signal a perturbed
+/// guard leaves the run unchanged. The kgen seam neither rewrites the
+/// breakpoint's SIGTRAP stop nor counts it against `skip`.
+#[test]
+fn f1_breakpoint_step_seam_interplay() {
+    let _g = lock();
+    let gx = build(Body::Mixed);
+    let out_rax = |t: &TArrival| t.out.as_ref().map(|o| o.state.rax).ok();
+    let quiet = run_translated(&gx, Knobs::default());
+    assert_eq!(out_rax(&quiet), Some(42), "quiet run");
+    assert_eq!(
+        (quiet.single_steps, quiet.breakpoint_steps),
+        (0, 1),
+        "the one cpuid ran to its breakpoint, not by single-step"
+    );
+
+    let t = run_translated(
+        &gx,
+        Knobs {
+            pre_original_step_signal: Some(USR1),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(out_rax(&t), Some(42), "signalled run");
+    let cpuid = t.info.base + gx.cpuid_off.unwrap();
+    let w3: Vec<(i32, u64)> = t
+        .report
+        .delivery_log
+        .iter()
+        .filter(|d| d.class == DeliveryClass::OriginalStep)
+        .map(|d| (d.signum, d.src_pc))
+        .collect();
+    assert_eq!(w3, vec![(USR1, cpuid)], "delivered before the cpuid ran");
+    assert_eq!(word(&t.data, COUNT as usize), 1, "handler ran once");
+    assert_eq!(
+        t.breakpoint_steps, 1,
+        "the interrupted attempt is not a breakpoint step"
+    );
+
+    for p in [W3Perturb::Pc, W3Perturb::Gpr, W3Perturb::Rflags] {
+        let t = run_translated(
+            &gx,
+            Knobs {
+                w3_perturb: Some(p),
+                ..Knobs::default()
+            },
+        );
+        assert_eq!(out_rax(&t), Some(42), "{p:?}, no signal: the run completes");
+        assert_eq!(t.breakpoint_steps, 1, "{p:?}, no signal: accepted");
+        assert!(t.report.delivery_log.is_empty(), "{p:?}: no delivery");
+        let t = run_translated(
+            &gx,
+            Knobs {
+                pre_original_step_signal: Some(USR1),
+                w3_perturb: Some(p),
+                ..Knobs::default()
+            },
+        );
+        assert_eq!(
+            t.out.as_ref().err(),
+            Some(&RunError::Refuse(liteinst_jit::Refuse::RemoteSubstrate {
+                operation: "original step: signal stop not at the pre-step state",
+                errno: 0,
+            })),
+            "{p:?}, signalled: the guard refuses at the pre-execution point"
+        );
+        assert_eq!(t.breakpoint_steps, 0, "{p:?}, signalled: nothing counted");
+    }
+
+    // TRAP_BRKPT (1): were the breakpoint stop rewritten to it, the
+    // acceptance would refuse the run.
+    for skip in [0u32, 2] {
+        let seam = (1, skip);
+        let t = run_translated(
+            &gx,
+            Knobs {
+                kgen: Some(seam),
+                ..Knobs::default()
+            },
+        );
+        assert_eq!(out_rax(&t), Some(42), "kgen {seam:?}: the run completes");
+        assert_eq!(t.breakpoint_steps, 1, "kgen {seam:?}: accepted");
+        assert_eq!(t.report.kgen_rewrites, 0, "kgen {seam:?}: no rewrite");
+        assert_eq!(t.kgen_after, Some(seam), "kgen {seam:?}: skip unchanged");
+    }
 }
 
 /// `W3_RETRY_LIMIT` in remote.rs, pinned as a literal (I1-H H2c):

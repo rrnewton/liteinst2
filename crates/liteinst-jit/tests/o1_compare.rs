@@ -4,6 +4,7 @@
 //! so cases must not run concurrently: every JIT test here holds
 //! the one serial lock (`lock()`).
 
+use iced_x86::{Code, Decoder, DecoderOptions};
 use liteinst_jit::exec::{Executable, Outcome, ProcessMemory, RunError};
 use liteinst_jit::fixtures;
 use liteinst_jit::handler::CaptureHandler;
@@ -1263,6 +1264,200 @@ fn ret_remap_matches_o1_or_refuses() {
         Err(RunError::Refuse(Refuse::StaleGeneration { .. })) => {}
         Err(other) => panic!("{name}: neither the new bytes nor a named refusal: {other:?}"),
     }
+}
+
+/// The step-by-breakpoint class, decoded here
+/// independently of the oracle: CPUID, RDTSC, RDTSCP, RDRAND, RDSEED
+/// and RDPID.
+fn is_class_code(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Cpuid
+            | Code::Rdtsc
+            | Code::Rdtscp
+            | Code::Rdrand_r16
+            | Code::Rdrand_r32
+            | Code::Rdrand_r64
+            | Code::Rdseed_r16
+            | Code::Rdseed_r32
+            | Code::Rdseed_r64
+            | Code::Rdpid_r64
+    )
+}
+
+/// The oracle runs every class instruction to a
+/// planted int3, never by single-step, on any host. On cpuid_leaf the
+/// CPUID's PC is absent from the recorded single-step PCs and exactly
+/// one breakpoint step retired. Across corpus v1, no single-stepped PC
+/// decodes (here, independently) to a class instruction, and the
+/// fixtures with one are listed with their breakpoint steps: today
+/// cpuid_leaf and redzone_reentry (one CPUID each, fixtures.rs), so a
+/// new class instruction in the corpus changes this list, and is run
+/// to a breakpoint by construction (the oracle decides by decode).
+#[test]
+fn o1_runs_class_instructions_to_a_breakpoint() {
+    let _g = lock();
+    let o1 = deadline::o1(CHILD, "cpuid_leaf", |_, _| {});
+    assert_eq!(o1.fault, None, "cpuid_leaf: oracle faulted");
+    let cpuid = o1.base + 5;
+    assert!(
+        !o1.single_step_pcs.contains(&cpuid),
+        "cpuid_leaf: the CPUID at {cpuid:#x} was single-stepped: {:x?}",
+        o1.single_step_pcs
+    );
+    assert_eq!(o1.breakpoint_steps, 1, "cpuid_leaf: one breakpoint step");
+    assert_eq!(
+        o1.single_step_pcs,
+        vec![o1.base, o1.base + 7],
+        "cpuid_leaf: only the mov and the ret were single-stepped"
+    );
+    assert_eq!((o1.steps, o1.instructions), (2, 3));
+
+    const CORPUS_V1: [&str; 21] = [
+        "sum_loop",
+        "branchy_even_sum",
+        "flags_adc",
+        "call_helper",
+        "rip_data",
+        "rep_movsb",
+        "rep_zero",
+        "rep_movsw_prefix",
+        "loop_insn",
+        "jrcxz",
+        "syscall_write",
+        "cpuid_leaf",
+        "compiled_c",
+        "redzone_reentry",
+        "ret_imm16",
+        "loopne_insn",
+        "loope_insn",
+        "rep_stosb_ok",
+        "repne_scasb",
+        "rep_lodsq",
+        "r11_data",
+    ];
+    let mut with_class: Vec<(&str, u64)> = Vec::new();
+    for name in CORPUS_V1 {
+        let o1 = deadline::o1(CHILD, name, |_, _| {});
+        assert_eq!(o1.fault, None, "{name}: oracle faulted");
+        let bytes = fixtures::by_name(name).bytes;
+        for &pc in &o1.single_step_pcs {
+            let off = pc.wrapping_sub(o1.base) as usize;
+            assert!(
+                off < bytes.len(),
+                "{name}: stepped {pc:#x} outside the fixture"
+            );
+            let code = Decoder::with_ip(64, &bytes[off..], pc, DecoderOptions::NONE)
+                .decode()
+                .code();
+            assert!(
+                !is_class_code(code),
+                "{name}: {code:?} at {pc:#x} was single-stepped"
+            );
+        }
+        if o1.breakpoint_steps > 0 {
+            with_class.push((name, o1.breakpoint_steps));
+        }
+    }
+    assert_eq!(
+        with_class,
+        [("cpuid_leaf", 1), ("redzone_reentry", 1)],
+        "the corpus v1 fixtures with a class instruction, and their breakpoint steps"
+    );
+}
+
+/// A CPUID in the last two bytes of its one-page
+/// mapping, with the next page unmapped by the fixture itself (`munmap`
+/// of base + 4096, then a jump to base + 4094), stops the oracle by
+/// name, "native step successor not mapped". With aligned peeks that is
+/// the reason only because the successor itself lies past the mapping.
+#[test]
+fn o1_breakpoint_successor_not_mapped_refuses_by_name() {
+    let _g = lock();
+    let mut bytes: Vec<u8> = Vec::with_capacity(4096);
+    // lea rdi, [rip + 0xff9]: the page after this one (base + 4096)
+    bytes.extend_from_slice(&[0x48, 0x8d, 0x3d, 0xf9, 0x0f, 0x00, 0x00]);
+    // mov esi, 4096
+    bytes.extend_from_slice(&[0xbe, 0x00, 0x10, 0x00, 0x00]);
+    // mov eax, 11 (SYS_munmap)
+    bytes.extend_from_slice(&[0xb8, 0x0b, 0x00, 0x00, 0x00]);
+    // syscall
+    bytes.extend_from_slice(&[0x0f, 0x05]);
+    // jmp base + 4094 (rel32 = 4094 - 24)
+    bytes.extend_from_slice(&[0xe9, 0xe6, 0x0f, 0x00, 0x00]);
+    bytes.resize(4094, 0xcc);
+    // cpuid: the mapping's last two bytes
+    bytes.extend_from_slice(&[0x0f, 0xa2]);
+    assert_eq!(bytes.len(), 4096);
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        deadline::o1_bytes(CHILD, &bytes, |_, _| {})
+    }));
+    let payload = match run {
+        Ok(o1) => panic!("the oracle ran past an unmapped successor: {:?}", o1.fault),
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("native step successor not mapped"),
+        "the refusal names its reason: {message}"
+    );
+}
+
+/// An instruction that runs into an unreadable page stops the oracle
+/// by name, "oracle decode at". The fixture unmaps base + 4096 and
+/// jumps to base + 4093, where `mov eax, imm32` (5 bytes) has only its
+/// opcode and two immediate bytes in the mapping. The fetch reads up
+/// to the page end, and the truncated bytes do not decode: no prefix
+/// of them is taken as a shorter instruction.
+#[test]
+fn o1_fetch_crossing_into_unmapped_page_refuses_by_name() {
+    let _g = lock();
+    let mut bytes: Vec<u8> = Vec::with_capacity(4096);
+    // lea rdi, [rip + 0xff9]: the page after this one (base + 4096)
+    bytes.extend_from_slice(&[0x48, 0x8d, 0x3d, 0xf9, 0x0f, 0x00, 0x00]);
+    // mov esi, 4096
+    bytes.extend_from_slice(&[0xbe, 0x00, 0x10, 0x00, 0x00]);
+    // mov eax, 11 (SYS_munmap)
+    bytes.extend_from_slice(&[0xb8, 0x0b, 0x00, 0x00, 0x00]);
+    // syscall
+    bytes.extend_from_slice(&[0x0f, 0x05]);
+    // jmp base + 4093 (rel32 = 4093 - 24)
+    bytes.extend_from_slice(&[0xe9, 0xe5, 0x0f, 0x00, 0x00]);
+    bytes.resize(4093, 0xcc);
+    // mov eax, imm32: the opcode and two of its four immediate bytes
+    bytes.extend_from_slice(&[0xb8, 0x01, 0x02]);
+    assert_eq!(bytes.len(), 4096);
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        deadline::o1_bytes(CHILD, &bytes, |_, _| {})
+    }));
+    let payload = match run {
+        Ok(o1) => panic!("the oracle ran a truncated instruction: {:?}", o1.fault),
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("oracle decode at"),
+        "the refusal names its reason: {message}"
+    );
+    // The pc in the message is the truncated instruction's, base + 4093
+    // (the base is page-aligned), not any other decode failure.
+    let pc = message
+        .rsplit("0x")
+        .next()
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+    assert_eq!(
+        pc.map(|pc| pc & 0xfff),
+        Some(0xffd),
+        "the refusal is at base + 4093: {message}"
+    );
 }
 
 /// Spawn census (I1-H H2c): every child this binary starts carries

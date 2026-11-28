@@ -32,6 +32,23 @@
 //! branch, a direct or indirect `jmp`/`call`, `ret` or
 //! `rt_sigreturn`); SIGNAL-CORPUS.md lists the limits.
 //!
+//! Step by breakpoint: a decoded CPUID, RDTSC,
+//! RDTSCP, RDRAND, RDSEED or RDPID (`is_breakpoint_class`, this
+//! module's own test) is never single-stepped: under some hypervisors
+//! the single-step trap of an intercepted instruction is lost, and the
+//! oracle then saw the stop only after the next instruction. It runs
+//! with `PTRACE_CONT` to an int3 planted at `pc + len` instead: the
+//! successor must lie in a private executable mapping (else a named
+//! failure), the aligned word holding it is patched with
+//! `PTRACE_POKETEXT` and read back, and only a SIGTRAP with
+//! `SI_KERNEL` at `pc + len + 1` and `orig_rax` -1 retires the
+//! instruction, after the RIP-delta check on the trap address minus
+//! one and before RIP is rewound to `pc + len`. The word is restored,
+//! and read back, before any stop is judged; every other stop is
+//! classified by its RIP. Every other instruction is single-stepped
+//! as above. In O1-S this applies only to a step that injects no
+//! signal (a delivery is still a `PTRACE_SINGLESTEP(sig)`).
+//!
 //! O1-S (I1-H): [`run_o1s`] steps the same bytes in the remote
 //! fixture child (so the process signal state matches a
 //! translated run's) and lets the kernel deliver every signal for
@@ -100,8 +117,16 @@ pub struct OracleOutcome {
     pub data_bytes: Vec<u8>,
     pub stack_window: Vec<u8>,
     pub stdout_tail: Vec<u8>,
-    /// `PTRACE_SINGLESTEP` requests made by this run.
+    /// `PTRACE_SINGLESTEP` requests made by this run. A class
+    /// instruction run to a planted breakpoint is not one (see
+    /// `breakpoint_steps`).
     pub steps: u64,
+    /// The PC of every `PTRACE_SINGLESTEP` request, in order
+    /// (a class instruction's PC is never here).
+    pub single_step_pcs: Vec<u64>,
+    /// Class instructions retired by step by breakpoint (see the
+    /// module doc): each ran with `PTRACE_CONT` to its planted int3.
+    pub breakpoint_steps: u64,
     /// Retired conditional branches by class:
     /// `[Jcc, LOOP/LOOPE/LOOPNE, JECXZ/JRCXZ]`.
     pub by_class: [u64; 3],
@@ -126,6 +151,10 @@ pub struct O1Stop {
 const STEP_CAP: u64 = 2_000_000;
 const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
+/// `si_code` of the ptrace report of an executed int3 (`do_int3`
+/// forces SIGTRAP with no siginfo, so the code is `SI_KERNEL`): the
+/// only code that retires a step by breakpoint.
+const SI_KERNEL: i32 = 0x80;
 /// `si_code` of the step stop at a handler's entry after an
 /// injected delivery: `signal_delivered` calls
 /// `ptrace_notify(SIGTRAP, 0)` for a stepping tracee and
@@ -174,6 +203,27 @@ fn branch_class(ins: &Instruction) -> usize {
     } else {
         0
     }
+}
+
+/// The step-by-breakpoint class: CPUID, RDTSC,
+/// RDTSCP, RDRAND, RDSEED and RDPID, which fall through to
+/// `pc + len`, touch no memory, and are the instructions a hypervisor
+/// may intercept. Decided from iced's `Code`, independent of the
+/// translator's `decode`.
+fn is_breakpoint_class(ins: &Instruction) -> bool {
+    matches!(
+        ins.code(),
+        Code::Cpuid
+            | Code::Rdtsc
+            | Code::Rdtscp
+            | Code::Rdrand_r16
+            | Code::Rdrand_r32
+            | Code::Rdrand_r64
+            | Code::Rdseed_r16
+            | Code::Rdseed_r32
+            | Code::Rdseed_r64
+            | Code::Rdpid_r64
+    )
 }
 
 fn decode_step(bytes: &[u8], pc: u64) -> Instruction {
@@ -477,6 +527,25 @@ fn read_mem(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
     n == buf.len() as isize
 }
 
+/// The bytes an instruction at `pc` can occupy (at most 15), cut at
+/// the first page that cannot be read. The CPU fetches only an
+/// instruction's own bytes, so one that ends just before an unmapped
+/// page is read whole. Returns how many bytes were read; 0 means
+/// `pc` itself is unreadable. An instruction that runs into the
+/// unreadable page then fails `decode_step` by name.
+fn read_insn_window(pid: i32, pc: u64, bytes: &mut [u8; 15]) -> usize {
+    const PAGE: u64 = 4096;
+    let first = bytes.len().min((PAGE - (pc & (PAGE - 1))) as usize);
+    if !read_mem(pid, pc, &mut bytes[..first]) {
+        return 0;
+    }
+    let rest = pc.wrapping_add(first as u64);
+    if first < bytes.len() && !read_mem(pid, rest, &mut bytes[first..]) {
+        return first;
+    }
+    bytes.len()
+}
+
 fn regs_to_state(r: &libc::user_regs_struct) -> GuestState {
     GuestState {
         rax: r.rax,
@@ -497,6 +566,295 @@ fn regs_to_state(r: &libc::user_regs_struct) -> GuestState {
         r15: r.r15,
         rflags: r.eflags,
         rip: r.rip,
+    }
+}
+
+/// End a run that failed by name in step by breakpoint: kill and reap
+/// the child first, so no stopped tracee outlives the panic.
+fn abort_run(pid: i32, message: String) -> ! {
+    ptrace(
+        libc::PTRACE_KILL,
+        pid,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    let mut status: i32 = 0;
+    // SAFETY: reaping our own traced child.
+    unsafe {
+        libc::waitpid(pid, &mut status, 0);
+    }
+    panic!("{message}");
+}
+
+/// The successor precondition over one `/proc/<pid>/maps` text: the
+/// mapping holding `addr` must be exactly `r-xp` (private, readable
+/// and executable, not writable). Each failure has its own name; a
+/// line this cannot parse fails closed. (The remote engine has its
+/// own copy: the oracle shares no step code with what it checks.)
+fn successor_mapping(maps: &str, addr: u64) -> Result<(), &'static str> {
+    let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let range = fields.next().and_then(|r| r.split_once('-'));
+        let (Some((lo, hi)), Some(perms)) = (range, fields.next()) else {
+            return Err("parse child maps");
+        };
+        let (Some(lo), Some(hi)) = (hex(lo), hex(hi)) else {
+            return Err("parse child maps");
+        };
+        if !(lo..hi).contains(&addr) {
+            continue;
+        }
+        return match perms.as_bytes() {
+            [_, _, _, b's'] => Err("native step successor in shared mapping"),
+            [b'r', b'-', b'x', b'p'] => Ok(()),
+            [_, _, b'x', b'p'] => Err("native step successor mapping not r-xp"),
+            [_, _, _, b'p'] => Err("native step successor page not executable"),
+            _ => Err("parse child maps"),
+        };
+    }
+    Err("native step successor not mapped")
+}
+
+/// O1's own text write: one aligned word by `PTRACE_POKETEXT`, which
+/// writes the r-x fixture page (FOLL_FORCE). Never the tracee seam.
+fn poke_word(pid: i32, addr: u64, word: u64) -> Result<(), std::io::Error> {
+    let r = ptrace(
+        libc::PTRACE_POKETEXT,
+        pid,
+        addr as usize as *mut u8,
+        word as usize as *mut u8,
+    );
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The int3 O1 planted at a class instruction's successor. `restore`
+/// puts the saved word back and reads it back; `Drop` puts it back
+/// on every other path (a panic included).
+struct O1Planted {
+    pid: i32,
+    word_addr: u64,
+    saved: u64,
+    armed: bool,
+}
+
+impl O1Planted {
+    /// Plant the int3 for the class instruction `insn` at `pc`, with
+    /// successor `at`: the mapping check, the aligned peek, the patch
+    /// and its readback. Every failure aborts the run by name.
+    fn plant(pid: i32, insn: &Instruction, pc: u64, at: u64) -> O1Planted {
+        let named = |what: &str| {
+            format!(
+                "O1 step-by-breakpoint: {what} ({:?} at {pc:#x}, successor {at:#x})",
+                insn.code()
+            )
+        };
+        let maps = match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+            Ok(maps) => maps,
+            Err(e) => abort_run(pid, format!("{}: {e}", named("read child maps"))),
+        };
+        if let Err(what) = successor_mapping(&maps, at) {
+            abort_run(pid, named(what));
+        }
+        let word_addr = at & !7;
+        let Some(saved) = read_u64(pid, word_addr) else {
+            abort_run(pid, named("native step successor not mapped"));
+        };
+        let mut bytes = saved.to_le_bytes();
+        bytes[(at - word_addr) as usize] = 0xcc;
+        let patched = u64::from_le_bytes(bytes);
+        let planted = O1Planted {
+            pid,
+            word_addr,
+            saved,
+            armed: true,
+        };
+        if let Err(e) = poke_word(pid, word_addr, patched) {
+            abort_run(
+                pid,
+                format!("{}: {e}", named("native step breakpoint write failed")),
+            );
+        }
+        if read_u64(pid, word_addr) != Some(patched) {
+            abort_run(pid, named("native step breakpoint readback mismatch"));
+        }
+        planted
+    }
+
+    /// Put the saved word back and read it back. A failure
+    /// aborts the run by name.
+    fn restore(&mut self) {
+        self.armed = false;
+        let back = poke_word(self.pid, self.word_addr, self.saved)
+            .ok()
+            .and_then(|()| read_u64(self.pid, self.word_addr));
+        if back != Some(self.saved) {
+            abort_run(
+                self.pid,
+                format!(
+                    "O1 step-by-breakpoint: breakpoint restore failed at {:#x}",
+                    self.word_addr
+                ),
+            );
+        }
+    }
+}
+
+impl Drop for O1Planted {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = poke_word(self.pid, self.word_addr, self.saved);
+        }
+    }
+}
+
+/// How one step-by-breakpoint stop is judged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SbbVerdict {
+    /// SIGTRAP, `SI_KERNEL`, at `pc + len + 1`, `orig_rax` -1.
+    Accepted,
+    /// At the instruction, with the pre-step registers: it did not run.
+    NotExecuted,
+    /// A named failure.
+    Refused(&'static str),
+    /// Any other RIP: the RIP-delta failure for `rip - 1`.
+    RipDelta,
+}
+
+/// Judge one stop after `PTRACE_CONT` of the class instruction at
+/// `pc` with its int3 at `at` (`pc + len`). `pre` holds the registers
+/// written before the resume.
+fn sbb_verdict(
+    pc: u64,
+    at: u64,
+    sig: i32,
+    si_code: i32,
+    regs: &libc::user_regs_struct,
+    pre: &libc::user_regs_struct,
+) -> SbbVerdict {
+    let trap = at.wrapping_add(1);
+    if sig == libc::SIGTRAP && si_code == SI_KERNEL {
+        return if regs.rip != trap {
+            SbbVerdict::RipDelta
+        } else if regs.orig_rax != u64::MAX {
+            SbbVerdict::Refused("breakpoint stop: orig_rax not -1")
+        } else {
+            SbbVerdict::Accepted
+        };
+    }
+    if regs.rip == pc && regs_to_state(regs) == regs_to_state(pre) {
+        SbbVerdict::NotExecuted
+    } else if regs.rip == at {
+        SbbVerdict::Refused("native step interrupted after retirement")
+    } else if regs.rip == trap {
+        SbbVerdict::Refused("breakpoint stop with unexpected siginfo")
+    } else {
+        SbbVerdict::RipDelta
+    }
+}
+
+/// How one step by breakpoint ended. The planted word is already
+/// restored and read back.
+enum SbbEnd {
+    /// Retired: the guest executed the planted int3; the registers are
+    /// rewound to `pc + len` (read back).
+    Retired(libc::user_regs_struct),
+    /// A stop at the instruction with the pre-step registers; it did
+    /// not run.
+    NotExecuted {
+        sig: i32,
+        /// The stop's `si_addr`.
+        fault_addr: u64,
+        regs: libc::user_regs_struct,
+    },
+    /// The child ended (this raw wait status), reaped by the wait.
+    Ended(i32),
+}
+
+/// Step by breakpoint for O1: run the class instruction `insn` at
+/// `pre.rip` with `PTRACE_CONT` to an int3 planted at its successor,
+/// and judge the stop. `predicted` is the step's own RIP prediction,
+/// checked on the trap address minus one before the rewind.
+fn sbb_resume(
+    pid: i32,
+    insn: &Instruction,
+    pre: &libc::user_regs_struct,
+    predicted: NextRip,
+) -> SbbEnd {
+    let pc = pre.rip;
+    let at = pc.wrapping_add(insn.len() as u64);
+    let mut planted = O1Planted::plant(pid, insn, pc, at);
+    let r = ptrace(
+        libc::PTRACE_CONT,
+        pid,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    assert_eq!(r, 0, "PTRACE_CONT: {}", std::io::Error::last_os_error());
+    let mut status: i32 = 0;
+    // SAFETY: waiting for our own traced child.
+    let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(w, pid);
+    if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+        // The child is single-threaded and this wait reaped it: the
+        // planted text went with its only task.
+        planted.armed = false;
+        return SbbEnd::Ended(status);
+    }
+    assert!(libc::WIFSTOPPED(status));
+    let sig = libc::WSTOPSIG(status);
+    let regs = get_regs(pid);
+    let info = get_siginfo(pid);
+    // SAFETY: siginfo was filled by PTRACE_GETSIGINFO.
+    let si_addr = unsafe { info.si_addr() } as usize as u64;
+    planted.restore();
+    match sbb_verdict(pc, at, sig, info.si_code, &regs, pre) {
+        SbbVerdict::Accepted => {
+            check_next_rip(insn, pc, predicted, regs.rip.wrapping_sub(1));
+            let mut rewound = regs;
+            rewound.rip = at;
+            set_regs(pid, &rewound);
+            let back = get_regs(pid);
+            if back.rip != at {
+                abort_run(
+                    pid,
+                    format!(
+                        "O1 step-by-breakpoint: rewind to {at:#x} read back {:#x}",
+                        back.rip
+                    ),
+                );
+            }
+            SbbEnd::Retired(back)
+        }
+        SbbVerdict::NotExecuted => SbbEnd::NotExecuted {
+            sig,
+            fault_addr: si_addr,
+            regs,
+        },
+        SbbVerdict::Refused(what) => abort_run(
+            pid,
+            format!(
+                "O1 step-by-breakpoint: {what} ({:?} at {pc:#x}: signal {sig} si_code {} \
+                 rip {:#x})",
+                insn.code(),
+                info.si_code,
+                regs.rip
+            ),
+        ),
+        SbbVerdict::RipDelta => {
+            check_next_rip(insn, pc, predicted, regs.rip.wrapping_sub(1));
+            abort_run(
+                pid,
+                format!(
+                    "O1 step-by-breakpoint: stop at {:#x} not judged by the RIP-delta check",
+                    regs.rip
+                ),
+            )
+        }
     }
 }
 
@@ -640,6 +998,8 @@ fn run_o1_impl(
     let mut fault: Option<(u64, i32)> = None;
     let mut fault_addr: u64 = 0;
     let mut steps: u64 = 0;
+    let mut single_step_pcs: Vec<u64> = Vec::new();
+    let mut breakpoint_steps: u64 = 0;
     let mut by_class = [0u64; 3];
     let mut stopped_at_target = false;
     let final_state = loop {
@@ -656,15 +1016,38 @@ fn run_o1_impl(
             break regs_to_state(&cur);
         }
         let mut bytes = [0u8; 15];
-        assert!(
-            read_mem(pid, cur.rip, &mut bytes),
-            "read insn at {:#x}",
-            cur.rip
-        );
-        let insn = decode_step(&bytes, cur.rip);
+        let n = read_insn_window(pid, cur.rip, &mut bytes);
+        assert!(n > 0, "read insn at {:#x}", cur.rip);
+        let insn = decode_step(&bytes[..n], cur.rip);
         let class = classify_step(&insn);
         let predicted = predict_next(pid, &insn, class, &cur);
         let prev_pc = cur.rip;
+        if is_breakpoint_class(&insn) {
+            match sbb_resume(pid, &insn, &cur, predicted) {
+                SbbEnd::Retired(_) => {
+                    breakpoint_steps += 1;
+                    assert!(
+                        steps + breakpoint_steps < STEP_CAP,
+                        "oracle step cap exceeded (breakpoint step)"
+                    );
+                    instructions += 1;
+                    continue;
+                }
+                SbbEnd::NotExecuted {
+                    sig,
+                    fault_addr: addr,
+                    regs,
+                } => {
+                    // The instruction did not run, as for a stepped
+                    // instruction's guest fault or trap.
+                    fault_addr = addr;
+                    fault = Some((prev_pc, sig));
+                    break regs_to_state(&regs);
+                }
+                SbbEnd::Ended(status) => panic!("child ended unexpectedly mid-run: {status:#x}"),
+            }
+        }
+        single_step_pcs.push(prev_pc);
         let r = ptrace(
             libc::PTRACE_SINGLESTEP,
             pid,
@@ -765,6 +1148,8 @@ fn run_o1_impl(
         stack_window,
         stdout_tail,
         steps,
+        single_step_pcs,
+        breakpoint_steps,
         by_class,
         stopped_at_target,
     }
@@ -955,6 +1340,7 @@ pub fn run_o1s(
     let mut inject: i32 = 0;
     let mut restart: Option<(u64, u64)> = None;
     let mut steps: u64 = 0;
+    let mut breakpoint_steps: u64 = 0;
     let mut cur = get_regs(pid);
     let (end, final_regs) = loop {
         if cur.rip == RETURN_SENTINEL {
@@ -973,16 +1359,55 @@ pub fn run_o1s(
             arrival_sent = true;
         }
         let mut code = [0u8; 15];
-        assert!(
-            read_mem(pid, cur.rip, &mut code),
-            "read insn at {:#x}",
-            cur.rip
-        );
-        let insn = decode_step(&code, cur.rip);
+        let n = read_insn_window(pid, cur.rip, &mut code);
+        assert!(n > 0, "read insn at {:#x}", cur.rip);
+        let insn = decode_step(&code[..n], cur.rip);
         let class = classify_step(&insn);
         let predicted = predict_next(pid, &insn, class, &cur);
         let delivering = inject;
         inject = 0;
+        if delivering == 0 && is_breakpoint_class(&insn) {
+            match sbb_resume(pid, &insn, &cur, predicted) {
+                SbbEnd::Retired(after) => {
+                    breakpoint_steps += 1;
+                    assert!(
+                        steps + breakpoint_steps < STEP_CAP,
+                        "o1s step cap exceeded (breakpoint step)"
+                    );
+                    // As for a step trap: a pending restart's next stop
+                    // must be its delivery stop.
+                    assert!(
+                        restart.is_none(),
+                        "o1s: syscall restart code at {:#x} not followed by a delivery",
+                        restart.map_or(0, |r| r.0)
+                    );
+                    instructions += 1;
+                    cur = after;
+                    continue;
+                }
+                SbbEnd::NotExecuted { sig, regs, .. } => {
+                    // The instruction did not run. As for a stepped
+                    // stop: a SIGTRAP is a guest trap, and any
+                    // other signal is about to be delivered, so it is
+                    // re-injected with the next step.
+                    if sig == libc::SIGTRAP {
+                        assert!(
+                            restart.is_none(),
+                            "o1s: syscall restart code at {:#x} not followed by a delivery",
+                            restart.map_or(0, |r| r.0)
+                        );
+                        break (O1sEnd::Trap { pc: cur.rip }, regs);
+                    }
+                    inject = sig;
+                    cur = regs;
+                    continue;
+                }
+                SbbEnd::Ended(status) if libc::WIFSIGNALED(status) => {
+                    break (O1sEnd::Killed(libc::WTERMSIG(status)), cur);
+                }
+                SbbEnd::Ended(status) => break (O1sEnd::Exited(libc::WEXITSTATUS(status)), cur),
+            }
+        }
         let r = ptrace(
             libc::PTRACE_SINGLESTEP,
             pid,
@@ -1179,6 +1604,9 @@ mod tests {
     //! single-steps (`decode_step`, `classify_step`,
     //! `predict_next_with`) and then `check_next_rip`; only the child
     //! is faked: its registers and its memory words.
+    //! Then the step-by-breakpoint controls: the class test, the
+    //! successor mapping check and the stop verdict, each on
+    //! fabricated input.
 
     use super::*;
 
@@ -1381,5 +1809,154 @@ mod tests {
                 ins.code()
             );
         }
+    }
+
+    /// The step-by-breakpoint class is exactly CPUID, RDTSC, RDTSCP,
+    /// RDRAND, RDSEED and RDPID; anything else (XGETBV included) is
+    /// single-stepped.
+    #[test]
+    fn breakpoint_class_is_the_six() {
+        for (bytes, code) in [
+            (&[0x0f, 0xa2][..], Code::Cpuid),
+            (&[0x0f, 0x31][..], Code::Rdtsc),
+            (&[0x0f, 0x01, 0xf9][..], Code::Rdtscp),
+            (&[0x48, 0x0f, 0xc7, 0xf0][..], Code::Rdrand_r64),
+            (&[0x0f, 0xc7, 0xf8][..], Code::Rdseed_r32),
+            (&[0xf3, 0x0f, 0xc7, 0xf8][..], Code::Rdpid_r64),
+        ] {
+            let ins = decode_step(bytes, PC);
+            assert_eq!(ins.code(), code, "decode of {bytes:02x?}");
+            assert!(is_breakpoint_class(&ins), "{code:?} is in the class");
+        }
+        const NOT_CLASS: [&[u8]; 3] = [&[0x0f, 0x05], &[0xc3], &[0x0f, 0x01, 0xd0]];
+        for bytes in NOT_CLASS {
+            let ins = decode_step(bytes, PC);
+            assert!(
+                !is_breakpoint_class(&ins),
+                "{:?} is single-stepped",
+                ins.code()
+            );
+        }
+    }
+
+    /// The successor mapping check on a fabricated maps text: a CPUID
+    /// in the last two bytes of an r-x page has its successor at the
+    /// page end, where nothing is mapped, and its aligned successor
+    /// word starts there too. A shared, a non-executable, and a
+    /// writable or unreadable executable successor are each refused by
+    /// their own name: only an exact `r-xp` mapping is accepted.
+    #[test]
+    fn successor_mapping_names_each_refusal() {
+        let maps = "7f0000000000-7f0000001000 r-xp 00000000 00:00 0\n\
+                    7f0000002000-7f0000003000 r-xs 00000000 00:05 12 /dev/zero\n\
+                    7f0000003000-7f0000004000 rw-p 00000000 00:00 0\n\
+                    7f0000004000-7f0000005000 rwxp 00000000 00:00 0\n\
+                    7f0000005000-7f0000006000 --xp 00000000 00:00 0\n";
+        assert_eq!(successor_mapping(maps, 0x7f00_0000_0ffe), Ok(()));
+        assert_eq!(
+            successor_mapping(maps, 0x7f00_0000_1000),
+            Err("native step successor not mapped"),
+            "a CPUID in the last two bytes of the r-x page"
+        );
+        assert_eq!(
+            successor_mapping(maps, 0x7f00_0000_2008),
+            Err("native step successor in shared mapping")
+        );
+        assert_eq!(
+            successor_mapping(maps, 0x7f00_0000_3008),
+            Err("native step successor page not executable")
+        );
+        assert_eq!(
+            successor_mapping(maps, 0x7f00_0000_4008),
+            Err("native step successor mapping not r-xp"),
+            "a writable executable successor"
+        );
+        assert_eq!(
+            successor_mapping(maps, 0x7f00_0000_5008),
+            Err("native step successor mapping not r-xp"),
+            "an unreadable executable successor"
+        );
+        assert_eq!(successor_mapping("x\n", 0x1000), Err("parse child maps"));
+        assert_eq!(
+            0x7f00_0000_1000_u64 & !7,
+            0x7f00_0000_1000,
+            "a page-end successor's aligned word starts past the mapping"
+        );
+    }
+
+    /// Every step-by-breakpoint stop shape on fabricated registers:
+    /// only the int3's own stop retires; a stop at the instruction with
+    /// the pre-step registers did not run; the successor, and the trap
+    /// address with any other siginfo, are named failures; anything
+    /// else is the RIP-delta failure for the trap address minus one.
+    #[test]
+    fn breakpoint_stop_verdicts() {
+        let pre = regs_at_pc(|r| r.rsp = 0x7000);
+        let at = PC + 2;
+        let stop = |rip: u64, orig_rax: u64| {
+            let mut regs = pre;
+            regs.rip = rip;
+            regs.orig_rax = orig_rax;
+            regs
+        };
+        let verdict = |sig: i32, code: i32, regs: libc::user_regs_struct| {
+            sbb_verdict(PC, at, sig, code, &regs, &pre)
+        };
+        let trap = libc::SIGTRAP;
+        assert_eq!(
+            verdict(trap, SI_KERNEL, stop(at + 1, u64::MAX)),
+            SbbVerdict::Accepted,
+            "the int3's own stop"
+        );
+        assert_eq!(
+            verdict(trap, SI_KERNEL, stop(at + 1, 0)),
+            SbbVerdict::Refused("breakpoint stop: orig_rax not -1"),
+            "orig_rax other than -1"
+        );
+        for rip in [at, at + 2] {
+            assert_eq!(
+                verdict(trap, SI_KERNEL, stop(rip, u64::MAX)),
+                SbbVerdict::RipDelta,
+                "an int3 stop at {rip:#x}"
+            );
+        }
+        for (sig, code) in [(libc::SIGUSR1, 0), (libc::SIGSEGV, 1)] {
+            assert_eq!(
+                verdict(sig, code, stop(PC, u64::MAX)),
+                SbbVerdict::NotExecuted,
+                "(a) signal {sig} at the instruction, pre-step registers"
+            );
+        }
+        let mut moved = stop(PC, u64::MAX);
+        moved.rbx ^= 1;
+        assert_eq!(
+            verdict(libc::SIGUSR1, 0, moved),
+            SbbVerdict::RipDelta,
+            "(a) needs the pre-step registers"
+        );
+        assert_eq!(
+            verdict(libc::SIGUSR1, 0, stop(at, u64::MAX)),
+            SbbVerdict::Refused("native step interrupted after retirement"),
+            "(b) a signal at the successor"
+        );
+        for code in [TRAP_BRKPT, TRAP_TRACE, 0] {
+            assert_eq!(
+                verdict(trap, code, stop(at + 1, u64::MAX)),
+                SbbVerdict::Refused("breakpoint stop with unexpected siginfo"),
+                "(c) SIGTRAP code {code} at the trap address"
+            );
+        }
+        assert_eq!(
+            verdict(libc::SIGUSR1, 0, stop(PC + 0x40, u64::MAX)),
+            SbbVerdict::RipDelta,
+            "(d) any other RIP"
+        );
+        // RipDelta is the RIP-delta check on the trap address minus one:
+        // it fails one past the trap address and passes at it.
+        let (ins, predicted) = predict(&[0x0f, 0xa2], &pre, &[]);
+        assert!(is_breakpoint_class(&ins));
+        assert_eq!(predicted, NextRip::Exact(at));
+        assert!(check_fails(&ins, predicted, (at + 2) - 1));
+        assert!(!check_fails(&ins, predicted, (at + 1) - 1));
     }
 }

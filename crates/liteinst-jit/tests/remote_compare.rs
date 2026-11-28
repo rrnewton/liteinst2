@@ -735,6 +735,100 @@ fn remote_compare_all() {
     check_blocked_write_restart_fails_closed();
 }
 
+/// The breakpoint step on cpuid_leaf, whose cpuid runs with
+/// `PTRACE_CONT` to an int3 planted at its successor (the `ret` at
+/// base + 7). Control: the run completes with one breakpoint step,
+/// no single-step, and the text read back unchanged. RIP seam: a seam
+/// that offsets the RIP the acceptance reads by one byte is refused by
+/// name ("original step: rip not at successor"), nothing is counted,
+/// the text is restored and the executable is not poisoned. Skipped
+/// restore: the mutation that skips the restore write is caught by the
+/// readback, refused by name ("breakpoint restore failed"), and poisons
+/// the executable, whose next run is refused; the int3 it left is seen.
+#[test]
+fn breakpoint_step_named_refusals() {
+    let _g = lock();
+    let fixture = fixtures::by_name("cpuid_leaf");
+    let text_of = |remote: &RemoteExecutable, base: u64| {
+        let mut text = vec![0u8; fixture.bytes.len()];
+        assert!(remote.read_mem(base, &mut text), "read the fixture text");
+        text
+    };
+    let refused = |operation: &'static str| {
+        RunError::Refuse(Refuse::RemoteSubstrate {
+            operation,
+            errno: 0,
+        })
+    };
+
+    let (mut remote, info, _deadline) = prepare_remote("cpuid_leaf", &[]);
+    let out = remote
+        .run(remote.initial_state(), RETURN_SENTINEL)
+        .expect("cpuid_leaf completes through the breakpoint step");
+    assert_eq!(out.state.rip, RETURN_SENTINEL);
+    assert_eq!(
+        (
+            remote.single_steps_for_test(),
+            remote.breakpoint_steps_for_test()
+        ),
+        (0, 1),
+        "control: one breakpoint step, no single-step"
+    );
+    assert_eq!(
+        text_of(&remote, info.base),
+        fixture.bytes,
+        "control: text restored"
+    );
+
+    let (mut remote, info, _deadline) = prepare_remote("cpuid_leaf", &[]);
+    remote.set_breakpoint_rip_offset_for_test(Some(1));
+    let r = remote.run(remote.initial_state(), RETURN_SENTINEL);
+    assert_eq!(
+        r.as_ref().err(),
+        Some(&refused("original step: rip not at successor")),
+        "rip seam: a post-step RIP one byte off"
+    );
+    assert_eq!(
+        remote.breakpoint_steps_for_test(),
+        0,
+        "rip seam: nothing counted"
+    );
+    assert!(!remote.is_poisoned(), "rip seam: restored, not poisoned");
+    assert_eq!(
+        text_of(&remote, info.base),
+        fixture.bytes,
+        "rip seam: text restored"
+    );
+
+    let (mut remote, info, _deadline) = prepare_remote("cpuid_leaf", &[]);
+    remote.set_skip_breakpoint_restore_for_test(true);
+    let r = remote.run(remote.initial_state(), RETURN_SENTINEL);
+    assert_eq!(
+        r.as_ref().err(),
+        Some(&refused("breakpoint restore failed")),
+        "skipped restore: caught by its readback"
+    );
+    assert!(remote.is_poisoned(), "skipped restore: poisoned");
+    let mut successor = [0u8; 1];
+    assert!(remote.read_mem(info.base + 7, &mut successor));
+    assert_eq!(
+        successor,
+        [0xcc],
+        "skipped restore: the mutation left the int3"
+    );
+    let again = remote.run(remote.initial_state(), RETURN_SENTINEL);
+    assert!(
+        matches!(
+            again,
+            Err(RunError::Refuse(Refuse::CodeInstall {
+                reason: "poisoned after a failed install",
+                ..
+            }))
+        ),
+        "skipped restore: a poisoned executable never resumes the guest: {again:?}"
+    );
+}
+
 /// P1b.1 T1 and T2, remote: in-region indirect transfers resolve in
 /// the traced child exactly as in-process (counts, every register,
 /// RIP, the buffers and the stack window with each pushed return

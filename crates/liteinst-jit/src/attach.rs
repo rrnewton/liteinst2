@@ -323,6 +323,13 @@ impl AttachedExecutable {
         self.inner.single_steps_for_test()
     }
 
+    /// Original instructions run to a planted int3 since the last
+    /// budget run started (the other half of the sum W2 judges), from
+    /// the remote engine's own counter.
+    pub fn breakpoint_steps_for_test(&self) -> u64 {
+        self.inner.breakpoint_steps_for_test()
+    }
+
     /// Read host memory (the harness's read-back).
     pub fn read_mem(&self, addr: u64, buf: &mut [u8]) -> bool {
         self.inner.read_mem(addr, buf)
