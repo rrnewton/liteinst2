@@ -496,6 +496,8 @@ pub(super) fn control_unchanged(
     before: &TaskStateSnapshot,
     after: &TaskStateSnapshot,
 ) -> Result<(), LaunchError> {
+    #[cfg(test)]
+    f2_diag::selftest(f2_diag::Site::Unchanged, before, after);
     let left = before.registers;
     let right = after.registers;
     let arithmetic = 1 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
@@ -524,6 +526,8 @@ pub(super) fn control_unchanged(
         )
         || left.eflags & !arithmetic != right.eflags & !arithmetic
     {
+        #[cfg(test)]
+        f2_diag::write_f2_record(f2_diag::Site::Unchanged, false, before, after);
         return Err(LaunchError::Invalid(
             "owned ordinary changed non-arithmetic control state",
         ));
@@ -538,6 +542,8 @@ pub(super) fn control_after_step(
     before: &TaskStateSnapshot,
     after: &TaskStateSnapshot,
 ) -> Result<(), LaunchError> {
+    #[cfg(test)]
+    f2_diag::selftest(f2_diag::Site::AfterStep, before, after);
     require_lineage_state(lineage, stop, before)?;
     require_state(after)?;
     if before.registers.orig_rax == u64::MAX {
@@ -569,6 +575,8 @@ pub(super) fn control_after_step(
         )
         || left.eflags & !arithmetic != right.eflags & !arithmetic
     {
+        #[cfg(test)]
+        f2_diag::write_f2_record(f2_diag::Site::AfterStep, false, before, after);
         return Err(LaunchError::Invalid(
             "owned ordinary changed non-arithmetic control state",
         ));
