@@ -10,9 +10,11 @@
 //! Witnesses per row, judged by `judge_row`:
 //! - W1: the JIT credited exactly k (n plus the owed count for a
 //!   handoff), and the oracle stopped at the same count;
-//! - W2: the JIT arm made no single-step (remote: the counter reads
-//!   0; in-process: no tracer exists), while the oracle arm did; a
-//!   plain remote cpuid run and `w2_control_attach` are the counter's positive controls;
+//! - W2: the JIT arm executed no original instruction (remote:
+//!   `original_steps`, single-steps plus breakpoint steps, reads 0;
+//!   in-process: no tracer exists), while the oracle arm single-stepped;
+//!   a plain remote cpuid run and `w2_control_attach` are the counters'
+//!   positive controls (the sum counts, and none of it is a single-step);
 //! - W3: the PMU delta over the stretch is 2 x JIT branches + poll
 //!   entries (guest RCBs, one budget `jnz` per credit, one poll
 //!   `jnz` per block entry); in-process, only when the ret-only
@@ -295,6 +297,10 @@ struct Measured {
     view: Option<View>,
     pmu_delta: Option<u64>,
     single_steps: Option<u64>,
+    /// Original instructions the JIT arm ran to a planted breakpoint
+    /// (the other half of W2's judged sum); `None` where
+    /// `single_steps` is.
+    breakpoint_steps: Option<u64>,
     /// The JIT arm's fixture base: a handoff PC minus this is the
     /// base-relative offset the oracle child (mapped elsewhere) stops
     /// at. 0 when the run failed before mapping.
@@ -307,6 +313,7 @@ fn failed(e: String) -> Measured {
         view: None,
         pmu_delta: None,
         single_steps: None,
+        breakpoint_steps: None,
         base: 0,
     }
 }
@@ -364,6 +371,7 @@ fn run_inprocess(name: &str, k: u64, pmu: Option<i32>) -> Measured {
         view,
         pmu_delta: before.zip(after).map(|(b, a)| a.wrapping_sub(b)),
         single_steps: None,
+        breakpoint_steps: None,
         base: guest.base,
     }
 }
@@ -401,6 +409,7 @@ fn run_remote(name: &str, k: u64) -> Measured {
     let after = pmu.and_then(perf_read);
     perf_close(pmu);
     let single_steps = Some(remote.single_steps_for_test());
+    let breakpoint_steps = Some(remote.breakpoint_steps_for_test());
     let mut data = vec![0u8; 128];
     let mut dst = vec![0u8; 32];
     let mut stack = vec![0u8; 136];
@@ -433,6 +442,7 @@ fn run_remote(name: &str, k: u64) -> Measured {
         view,
         pmu_delta: before.zip(after).map(|(b, a)| a.wrapping_sub(b)),
         single_steps,
+        breakpoint_steps,
         base: info.base,
     }
 }
@@ -462,10 +472,12 @@ fn calibrate(pmu: Option<i32>) -> Vec<Option<u64>> {
 }
 
 /// W2 positive control: a plain (unbudgeted) remote run of
-/// cpuid_leaf steps its cpuid through the remote single-step site,
-/// so the JIT-side counter must read more than 0 there. A counter
-/// that never counts would otherwise pass W2 unnoticed.
-fn w2_control() -> Result<u64, String> {
+/// cpuid_leaf runs its cpuid through the remote engine's breakpoint
+/// step, so W2's judged sum must read more than 0
+/// there, and its single-step part 0 (`w2_control_failures`). A
+/// counter that never counts would otherwise pass W2 unnoticed.
+/// Returns `(single_steps, breakpoint_steps)`.
+fn w2_control() -> Result<(u64, u64), String> {
     let name = "cpuid_leaf";
     let fixture = fixtures::by_name(name);
     let (mut remote, _deadline) =
@@ -492,7 +504,30 @@ fn w2_control() -> Result<u64, String> {
     remote
         .run(state, RETURN_SENTINEL)
         .map_err(|e| format!("run: {e:?}"))?;
-    Ok(remote.single_steps_for_test())
+    Ok((
+        remote.single_steps_for_test(),
+        remote.breakpoint_steps_for_test(),
+    ))
+}
+
+/// The W2 controls' assertions on one control read
+/// `(single_steps, breakpoint_steps)`: the judged sum
+/// (`original_steps`) counts, and none of it is a single-step, the
+/// positive witness that cpuid_leaf's cpuid went through the
+/// breakpoint. `prefix` names the arm's control.
+fn w2_control_failures(prefix: &str, control: &Result<(u64, u64), String>) -> Vec<String> {
+    let mut failures = Vec::new();
+    let original = match control {
+        Ok((single, breakpoint)) => original_steps(Some(*single), Some(*breakpoint)),
+        Err(e) => Err(e.clone()),
+    };
+    if !matches!(original, Ok(Some(n)) if n > 0) {
+        failures.push(format!("{prefix}: counter did not count: {control:?}"));
+    }
+    if matches!(control, Ok((single, _)) if *single != 0) {
+        failures.push(format!("{prefix}: cpuid_leaf single-stepped: {control:?}"));
+    }
+    failures
 }
 
 // ---------------------------------------------------------------
@@ -701,6 +736,7 @@ fn run_attach(name: &str, k: u64) -> Measured {
     let after = pmu.and_then(perf_read);
     perf_close(pmu);
     let single_steps = Some(exec.single_steps_for_test());
+    let breakpoint_steps = Some(exec.breakpoint_steps_for_test());
     let mut data = vec![0u8; 128];
     let mut dst = vec![0u8; 32];
     let mut stack = vec![0u8; 136];
@@ -733,16 +769,19 @@ fn run_attach(name: &str, k: u64) -> Measured {
         view,
         pmu_delta: before.zip(after).map(|(b, a)| a.wrapping_sub(b)),
         single_steps,
+        breakpoint_steps,
         base: info.base,
     }
 }
 
 /// The Attach arm's W2 positive control: a plain unbudgeted attach
-/// run of cpuid_leaf, on its own host process, steps its cpuid through
-/// the remote engine's single-step site, so the counter the Attach rows
-/// read must exceed 0 here. 0 is a W2 FAIL for the Attach arm. The
-/// premise reads run first: the unbudgeted run consults the mirror.
-fn w2_control_attach() -> Result<u64, String> {
+/// run of cpuid_leaf, on its own host process, runs its cpuid through
+/// the remote engine's breakpoint step, so the sum the
+/// Attach rows are judged on must exceed 0 here, and its single-step
+/// part be 0 (`w2_control_failures`). A failure is a W2 FAIL for the
+/// Attach arm. The premise reads run first: the unbudgeted run consults
+/// the mirror. Returns `(single_steps, breakpoint_steps)`.
+fn w2_control_attach() -> Result<(u64, u64), String> {
     let name = "cpuid_leaf";
     let fixture = fixtures::by_name(name);
     let (host, _deadline) =
@@ -777,7 +816,10 @@ fn w2_control_attach() -> Result<u64, String> {
     state.rcx = rcx;
     exec.run(state, RETURN_SENTINEL)
         .map_err(|e| format!("run: {}", attach_error(&e)))?;
-    Ok(exec.single_steps_for_test())
+    Ok((
+        exec.single_steps_for_test(),
+        exec.breakpoint_steps_for_test(),
+    ))
 }
 
 /// The core-limit premise, named C1 in failure messages: RLIMIT_CORE
@@ -1068,6 +1110,10 @@ struct Row {
     state_mismatch: Option<String>,
     /// Remote: single-steps in the JIT arm; in-process: no tracer.
     jit_single_steps: Option<u64>,
+    /// Remote: original instructions the JIT arm ran to a planted
+    /// breakpoint; in-process: no tracer. W2 judges the sum
+    /// (`original_steps`), never either part alone.
+    jit_breakpoint_steps: Option<u64>,
     exits: u64,
     entries: u64,
     poll_entries: u64,
@@ -1093,6 +1139,22 @@ enum Verdict {
 }
 
 const LOOP_FINDING: &str = "PMU-LOOP-CLASS-NOT-COUNTED";
+
+/// W2's judged quantity, derived here and nowhere
+/// else: the original instructions the JIT arm's tracer executed,
+/// single-stepped plus run to a planted breakpoint (saturating, so a
+/// nonzero part never sums to 0). `Ok(None)` only when the arm has
+/// neither counter (in-process: no tracer); one counter without the
+/// other is a wiring error.
+fn original_steps(single: Option<u64>, breakpoint: Option<u64>) -> Result<Option<u64>, String> {
+    match (single, breakpoint) {
+        (None, None) => Ok(None),
+        (Some(s), Some(b)) => Ok(Some(s.saturating_add(b))),
+        (s, b) => Err(format!(
+            "wiring: single-steps {s:?} with breakpoint steps {b:?}"
+        )),
+    }
+}
 
 fn judge_row(r: &Row, inproc_calibrated: bool) -> Verdict {
     let fail = Verdict::Fail;
@@ -1140,11 +1202,21 @@ fn judge_row(r: &Row, inproc_calibrated: bool) -> Verdict {
     if let Some(m) = &r.state_mismatch {
         return fail(format!("STATE: {m}"));
     }
-    // W2. Attach is a tracer arm like Remote: Some(0) only, and never
-    // judged as InProcess (so the calibration rule below skips it).
-    match (r.mode, r.jit_single_steps) {
+    // W2, on `original_steps`. Attach is a tracer arm
+    // like Remote: Some(0) only, and never judged as InProcess (so the
+    // calibration rule below skips it).
+    let original = match original_steps(r.jit_single_steps, r.jit_breakpoint_steps) {
+        Ok(original) => original,
+        Err(e) => return fail(format!("W2: {:?} {e}", r.mode)),
+    };
+    match (r.mode, original) {
         (Mode::Remote, Some(0)) | (Mode::InProcess, None) | (Mode::Attach, Some(0)) => {}
-        (m, s) => return fail(format!("W2: {m:?} jit single-steps {s:?}")),
+        (m, s) => {
+            return fail(format!(
+                "W2: {m:?} jit original steps {s:?} (single-steps {:?}, breakpoint steps {:?})",
+                r.jit_single_steps, r.jit_breakpoint_steps
+            ));
+        }
     }
     if r.k >= 1 && r.oracle_steps == 0 {
         return fail("W2: oracle arm made no single-step".to_string());
@@ -1286,6 +1358,7 @@ fn row(mode: Mode, name: &'static str, k: u64, m: &Measured, to_k: &OracleOutcom
         tail_reachable: to_k.stopped_at_target,
         state_mismatch: None,
         jit_single_steps: m.single_steps,
+        jit_breakpoint_steps: m.breakpoint_steps,
         exits: 0,
         entries: 0,
         poll_entries: 0,
@@ -1366,10 +1439,8 @@ fn budget_tail_corpus_v1() {
     deadline::set_child_cpu_cap(60, 65);
     let mut failures: Vec<String> = Vec::new();
     let control = w2_control();
-    println!("W2-CONTROL\tsingle_steps={control:?}");
-    if !matches!(control, Ok(n) if n > 0) {
-        failures.push(format!("W2 control: counter did not count: {control:?}"));
-    }
+    println!("W2-CONTROL\t(single_steps, breakpoint_steps)={control:?}");
+    failures.extend(w2_control_failures("W2 control", &control));
     let pmu_in = perf_open(0, true);
     println!(
         "PMU\tevent={:?}\tinprocess_fd_open={}",
@@ -1404,15 +1475,15 @@ fn budget_tail_corpus_v1() {
     println!("CALIBRATION\treadings={readings:?}\taccepted={calibrated}");
     println!(
         "COLUMNS\tmode\tfixture\tk\tT\tend\tjit_branches\tremaining\toracle_branches\t\
-         oracle_steps\tby_class\tjit_single_steps\texits\tentries\tpoll_entries\tpmu_delta\t\
-         expected\tverdict"
+         oracle_steps\tby_class\tjit_single_steps\tjit_breakpoint_steps\texits\tentries\t\
+         poll_entries\tpmu_delta\texpected\tverdict"
     );
     let mut judged: Vec<(Row, u64, Verdict)> = Vec::new();
     for (r, total) in rows {
         let v = judge_row(&r, calibrated);
         println!(
             "ROW\t{:?}\t{}\t{}\t{total}\t{}\t{}\t{}\t{}\t{}\t\
-             {:?}\t{:?}\t{}\t{}\t{}\t{:?}\t{}\t{v:?}",
+             {:?}\t{:?}\t{:?}\t{}\t{}\t{}\t{:?}\t{}\t{v:?}",
             r.mode,
             r.fixture,
             r.k,
@@ -1423,6 +1494,7 @@ fn budget_tail_corpus_v1() {
             r.oracle_steps,
             r.by_class,
             r.jit_single_steps,
+            r.jit_breakpoint_steps,
             r.exits,
             r.entries,
             r.poll_entries,
@@ -1485,12 +1557,8 @@ fn budget_tail_corpus_v1() {
     // LAST, as every Attach failure is, so the arm-specific mutant kill
     // lines keep naming the first failing InProcess or Remote row.
     let control_attach = w2_control_attach();
-    println!("W2-CONTROL-ATTACH\tsingle_steps={control_attach:?}");
-    if !matches!(control_attach, Ok(n) if n > 0) {
-        failures.push(format!(
-            "Attach W2 control: counter did not count: {control_attach:?}"
-        ));
-    }
+    println!("W2-CONTROL-ATTACH\t(single_steps, breakpoint_steps)={control_attach:?}");
+    failures.extend(w2_control_failures("Attach W2 control", &control_attach));
     // PC-1, N1 and N2, the naming rule's controls, then PC-2, the proof
     // of the core-limit premise on this host. Their failures are pushed
     // LAST, as every Attach failure is.
@@ -1528,6 +1596,7 @@ fn synthetic() -> Row {
         tail_reachable: true,
         state_mismatch: None,
         jit_single_steps: Some(0),
+        jit_breakpoint_steps: Some(0),
         exits: 3,
         entries: 3,
         poll_entries: 4,
@@ -1571,6 +1640,89 @@ fn judge_selftest_attach_w2() {
         Verdict::Pass,
         "an Attach row's W3 does not depend on in-process calibration"
     );
+}
+
+/// W2's judged sum. For Remote and Attach rows,
+/// (single-steps, breakpoint steps) = (0, 1) and (1, 0) FAIL W2 and
+/// (0, 0) PASSES; one counter without the other fails as a wiring
+/// error; an in-process row passes W2 only with neither. The controls'
+/// rule, for both arms: the sum must count and no part may be a
+/// single-step.
+#[test]
+fn judge_selftest_w2_original_steps() {
+    let _bound = deadline::TestBound::arm();
+    for mode in [Mode::Remote, Mode::Attach] {
+        let mut base = synthetic();
+        base.mode = mode;
+        for (single, breakpoint, passes) in [(0, 1, false), (1, 0, false), (0, 0, true)] {
+            let mut r = base.clone();
+            r.jit_single_steps = Some(single);
+            r.jit_breakpoint_steps = Some(breakpoint);
+            let v = judge_row(&r, true);
+            if passes {
+                assert_eq!(
+                    v,
+                    Verdict::Pass,
+                    "{mode:?} ({single}, {breakpoint}) passes W2"
+                );
+            } else {
+                assert!(
+                    is_fail_named(&v, "W2: "),
+                    "{mode:?} ({single}, {breakpoint}) must fail W2: {v:?}"
+                );
+            }
+        }
+        for (single, breakpoint) in [(Some(0), None), (None, Some(0))] {
+            let mut r = base.clone();
+            r.jit_single_steps = single;
+            r.jit_breakpoint_steps = breakpoint;
+            assert!(
+                is_fail_named(&judge_row(&r, true), "W2: "),
+                "{mode:?} ({single:?}, {breakpoint:?}) is a wiring error"
+            );
+        }
+    }
+    let mut r = synthetic();
+    r.mode = Mode::InProcess;
+    r.jit_single_steps = None;
+    r.jit_breakpoint_steps = None;
+    assert_eq!(
+        judge_row(&r, true),
+        Verdict::Pass,
+        "in-process: neither counter"
+    );
+    r.jit_breakpoint_steps = Some(0);
+    assert!(
+        is_fail_named(&judge_row(&r, true), "W2: "),
+        "in-process with a breakpoint counter is a wiring error"
+    );
+    assert_eq!(original_steps(Some(2), Some(3)), Ok(Some(5)));
+    assert_eq!(original_steps(None, None), Ok(None));
+    for prefix in ["W2 control", "Attach W2 control"] {
+        assert_eq!(
+            w2_control_failures(prefix, &Ok((0, 1))),
+            Vec::<String>::new(),
+            "{prefix}: (0, 1) passes"
+        );
+        assert_eq!(
+            w2_control_failures(prefix, &Ok((0, 0))),
+            vec![format!("{prefix}: counter did not count: Ok((0, 0))")],
+            "{prefix}: a sum of 0 fails"
+        );
+        assert_eq!(
+            w2_control_failures(prefix, &Ok((1, 0))),
+            vec![format!("{prefix}: cpuid_leaf single-stepped: Ok((1, 0))")],
+            "{prefix}: a single-step fails"
+        );
+        let err: Result<(u64, u64), String> = Err("spawn: refused".to_string());
+        assert_eq!(
+            w2_control_failures(prefix, &err),
+            vec![format!(
+                "{prefix}: counter did not count: Err(\"spawn: refused\")"
+            )],
+            "{prefix}: a failed control fails"
+        );
+    }
 }
 
 #[test]
@@ -1623,6 +1775,7 @@ fn judge_selftest_rows() {
     let mut vacuous_uncal = vacuous_no_pmu.clone();
     vacuous_uncal.mode = Mode::InProcess;
     vacuous_uncal.jit_single_steps = None;
+    vacuous_uncal.jit_breakpoint_steps = None;
     vacuous_uncal.pmu_delta = Some(14);
     assert!(
         is_fail_named(&judge_row(&vacuous_uncal, false), "VACUOUS: "),
@@ -1705,6 +1858,7 @@ fn judge_selftest_rows() {
     let mut r = base.clone();
     r.mode = Mode::InProcess;
     r.jit_single_steps = None;
+    r.jit_breakpoint_steps = None;
     assert_eq!(
         judge_row(&r, false),
         Verdict::Uncalibrated,
