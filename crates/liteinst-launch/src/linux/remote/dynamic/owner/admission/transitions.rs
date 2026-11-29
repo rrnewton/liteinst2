@@ -3,6 +3,7 @@
 //! permit: the actual owner and whole-mm hold authenticate every native step.
 use super::super::trusted::{self, StateTransform, TrapExpectation};
 use super::census::{OwnerConsumption, Reservation};
+use super::completion::native_completion_code_matches;
 use super::*;
 use crate::gate::domain::{PAGE, PendingAdmission};
 use crate::lifecycle::TaskState;
@@ -942,8 +943,13 @@ impl AdmissionOwner {
                             info.as_mut_ptr() as usize,
                         )?;
                         let info = DynamicSignalInfo { raw: info };
+                        // A NativeCompleted stop accepts exactly the trap of the
+                        // completion that produced it: TRAP_TRACE for a single
+                        // step, and SI_KERNEL only when its retained native record
+                        // is a breakpoint. Never either code for both kinds.
                         let code_matches = if current.phase == AdmissionPhase::NativeCompleted {
-                            info.code() == libc::TRAP_TRACE
+                            let kind = self.native_completion_trap(&current);
+                            native_completion_code_matches(kind, info.code())
                         } else {
                             matches!(info.code(), libc::SI_KERNEL | libc::TRAP_BRKPT)
                         };

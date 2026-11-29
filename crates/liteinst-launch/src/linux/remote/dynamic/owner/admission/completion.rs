@@ -15,6 +15,10 @@ use crate::selected::{CompletedInstruction, Operation, SyscallAbi};
 use crate::trap_coverage::{TrapGuard, TrapGuardRole};
 
 #[cfg(test)]
+mod breakpoint_consume_tests;
+#[cfg(test)]
+mod breakpoint_evidence_tests;
+#[cfg(test)]
 mod journal_dispatch_tests;
 #[cfg(test)]
 mod journal_native_budget_tests;
@@ -432,10 +436,11 @@ impl AdmissionOwner {
             }
             self.check_completion_budget(owner, reservation, successors, true, 1)?;
             let current = self.native.admission_current(task)?;
+            let mut counted = None;
             // SAFETY: the exact finite syscall policy was checked before any
             // release. The whole decode is restored RX, all siblings are held,
             // and this owner retains the closed rearm interlock/window.
-            match unsafe {
+            let outcome = unsafe {
                 native_selected::execute(
                     owner,
                     &mut self.native,
@@ -448,8 +453,16 @@ impl AdmissionOwner {
                         journal: kernel_attempt,
                     },
                     until,
-                )?
-            } {
+                    &mut counted,
+                )
+            };
+            // A counted breakpoint-step refusal (a successor precondition, or an
+            // interruption after retirement) closes the session by name. Its
+            // typed signal is counted with the gate metrics.
+            if let Some(refusal) = counted {
+                refusal.count(&mut self.metrics.pages);
+            }
+            match outcome? {
                 OriginalOutcome::Completed(completed) => CompletionEvidence::Native(completed),
                 OriginalOutcome::Event(event) => CompletionEvidence::Event(event),
             }
@@ -767,8 +780,13 @@ impl AdmissionOwner {
                 }
                 let input = record.input.as_ref().expect("native selected input");
                 match &completed.evidence {
-                    OriginalEvidence::CpuTrace { raw } => {
-                        validate_cpu_trace(raw)?;
+                    OriginalEvidence::CpuTrace { .. } | OriginalEvidence::CpuBreakpoint { .. } => {
+                        validate_native_cpu_evidence(
+                            input.instruction().operation(),
+                            input.instruction().next_pc(),
+                            &completed.evidence,
+                            after.registers.rip,
+                        )?;
                         let typed = input.validate_native_completion(&after.registers)?;
                         let mut selected = after.clone();
                         selected.phase = StopPhase::SelectedComplete { invocation };
@@ -1227,6 +1245,105 @@ fn validate_cpu_trace(raw: &[u8; 128]) -> Result<(), GateError> {
         ));
     }
     Ok(())
+}
+
+/// The native selected CPU evidence and its class binding. The operation and
+/// `next_pc` come from the record's own input and `after_rip` from its current
+/// held state; the evidence supplies only its own trap facts. A class
+/// instruction completes only by its breakpoint, so a CPU trace for one is
+/// refused: a single-step site that was missed cannot pass silently.
+fn validate_native_cpu_evidence(
+    operation: Operation,
+    next_pc: u64,
+    evidence: &OriginalEvidence,
+    after_rip: u64,
+) -> Result<(), GateError> {
+    let class = crate::gate::domain::operation_steps_by_breakpoint(operation);
+    let (raw, planted_at, trap_rip, orig_rax) = match evidence {
+        OriginalEvidence::CpuTrace { .. } if class => {
+            return Err(GateError::Refused("class requires breakpoint evidence"));
+        }
+        OriginalEvidence::CpuTrace { raw } => return validate_cpu_trace(raw),
+        OriginalEvidence::CpuBreakpoint {
+            raw,
+            planted_at,
+            trap_rip,
+            orig_rax,
+        } => (raw, *planted_at, *trap_rip, *orig_rax),
+        OriginalEvidence::Syscall(_) => {
+            return Err(GateError::Refused(
+                "dynamic CPU completion has syscall evidence",
+            ));
+        }
+    };
+    let signal = DynamicSignalInfo { raw: *raw };
+    if !class {
+        return Err(GateError::Refused(
+            "dynamic breakpoint evidence for a non-class instruction",
+        ));
+    }
+    if planted_at != next_pc {
+        return Err(GateError::Refused(
+            "dynamic breakpoint is not at the record's successor",
+        ));
+    }
+    if planted_at.checked_add(1) != Some(trap_rip) {
+        return Err(GateError::Refused(
+            "dynamic breakpoint trap address differs",
+        ));
+    }
+    if orig_rax != u64::MAX {
+        return Err(GateError::Refused("dynamic breakpoint orig_rax is not -1"));
+    }
+    if signal.signal() != libc::SIGTRAP || signal.code() != libc::SI_KERNEL {
+        return Err(GateError::Refused(
+            "dynamic completion lost actual breakpoint provenance",
+        ));
+    }
+    if after_rip != planted_at {
+        return Err(GateError::Refused(
+            "dynamic breakpoint completion is not rewound to its successor",
+        ));
+    }
+    Ok(())
+}
+
+/// How a NativeCompleted stop was trapped, from the retained evidence of the
+/// completion that produced it. It selects that stop's one accepted si_code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CompletionTrapKind {
+    /// A ptrace single-step, TRAP_TRACE: a collateral MOV, and every
+    /// NativeCompleted stop without a native breakpoint record, as before.
+    SingleStep,
+    /// The INT3 planted at a class instruction's successor, SI_KERNEL.
+    Breakpoint,
+}
+
+/// Whether a NativeCompleted stop's raw si_code is exactly its completion's
+/// trap. Each kind accepts one code, and neither accepts the other's.
+pub(super) fn native_completion_code_matches(kind: CompletionTrapKind, code: i32) -> bool {
+    match kind {
+        CompletionTrapKind::SingleStep => code == libc::TRAP_TRACE,
+        CompletionTrapKind::Breakpoint => code == libc::SI_KERNEL,
+    }
+}
+
+impl AdmissionOwner {
+    /// The trap kind of the held NativeCompleted stop `current`. It is a
+    /// breakpoint only when a retained native (never collateral) completion
+    /// record holds exactly this stop with breakpoint evidence. Every other
+    /// NativeCompleted stop keeps the single-step trap.
+    pub(super) fn native_completion_trap(&self, current: &AdmissionStop) -> CompletionTrapKind {
+        for record in self.completion_history.iter().rev() {
+            if let CompletionEvidence::Native(completed) = &record.evidence
+                && completed.stop == *current
+                && matches!(completed.evidence, OriginalEvidence::CpuBreakpoint { .. })
+            {
+                return CompletionTrapKind::Breakpoint;
+            }
+        }
+        CompletionTrapKind::SingleStep
+    }
 }
 
 pub(super) fn same_state(observed: &ObservedStop, state: &TaskStateSnapshot) -> bool {

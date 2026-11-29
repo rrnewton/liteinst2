@@ -91,6 +91,29 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
 - The published crates set `package.metadata.docs.rs` to build documentation
   for `x86_64-unknown-linux-gnu`; the root crate also enables the
   `offline-router` feature for docs.rs. (commit `3e986291`)
+- `liteinst-launch` no longer single-steps CPUID, RDRAND, RDSEED, RDPID, RDTSC
+  or RDTSCP. On AMD EPYC under Azure Hyper-V, a ptrace single-step over such an
+  instruction can lose its trap. The native selected owner, the selected page
+  gate and the single-task page gate now run the instruction to an INT3
+  planted at its successor, and accept only SIGTRAP with `SI_KERNEL` one byte
+  past the successor, with `orig_rax` -1; that RIP check runs before the
+  rewind. The successor must lie in a private `r-xp` mapping, and the planted
+  word is restored and read back before any stop is acted on. Completion
+  evidence for these instructions is a breakpoint record; a single-step trace
+  for one is refused. The dynamic owner's held completion stop accepts exactly
+  its own trap code: SI_KERNEL after a breakpoint step, TRAP_TRACE after a
+  single-step. Collateral immediate MOVs are still single-stepped. New
+  refusals, each by its own name: "native step successor not mapped", "native
+  step successor in shared mapping", "native step successor mapping not
+  r-xp", "native step successor page not executable", "native step successor
+  word unreadable", "native step interrupted after retirement", "breakpoint
+  stop with unexpected siginfo", "breakpoint stop: orig_rax not -1",
+  "breakpoint restore failed", "class requires breakpoint evidence" and
+  "pending selected step: class lacks reference single-step qualification".
+  New gate metrics: `single_thread_pending_steps`,
+  `native_step_interrupted_after_retirement` and
+  `native_step_successor_refusals` (the four successor-mapping refusals).
+  (commit to be named when it lands)
 
 ### Fixed
 

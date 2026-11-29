@@ -1,8 +1,9 @@
 //! First-touch page gating with separate A1 and ptrace-reference CPUID paths.
 //!
-//! The single-task gate offers a slow native SINGLESTEP reference and a native
-//! replacement callback through A1. The concurrent gate registers a fixed set
-//! of real shared-mm workers and publishes under collective stopped exclusion.
+//! The single-task gate offers a slow native reference, which runs the CPUID
+//! to an INT3 at its successor, and a native replacement callback through A1.
+//! The concurrent gate registers a fixed set of real shared-mm workers and
+//! publishes under collective stopped exclusion.
 //! Both require declared immutable code. The explicit selected backend supplies
 //! typed CPU/syscall dispatch and optional overlap guards; general lifecycle
 //! support is outside this module.
@@ -17,7 +18,7 @@ use liteinst_admission::oracle_chain::{
     CacheCorruption, CacheLimits, CacheUsage, Inspection, InspectionSource, OracleMiss,
 };
 use liteinst_admission::returns::CallReturnLedger;
-use liteinst_admission::scan::{AdmissionOracle, Candidate, Policy, Verdict};
+use liteinst_admission::scan::{AdmissionOracle, Candidate, Policy, SiteClass, Verdict};
 
 use crate::core_remote::CpuidPublisher;
 
@@ -146,6 +147,17 @@ pub struct GateMetrics {
     pub collateral_guards: usize,
     /// Original collateral instructions completed without logical callbacks.
     pub collateral_completions: usize,
+    /// Pending selected sites that entered the single-task gate's own native
+    /// step, whether run to a breakpoint or refused by class. Sites executed by
+    /// the selected backend never enter it.
+    pub single_thread_pending_steps: usize,
+    /// Native breakpoint steps stopped after the instruction retired but before
+    /// the INT3 at its successor ran. Each one closes execution by name.
+    pub native_step_interrupted_after_retirement: usize,
+    /// Native breakpoint steps refused before planting because the successor
+    /// is not in a private `r-xp` mapping: not mapped, shared, not executable
+    /// (for example a still-gated page) or not exactly `r-xp`.
+    pub native_step_successor_refusals: usize,
 }
 
 /// Work in one live-owner inspection phase, never historical report metrics.
@@ -445,25 +457,34 @@ impl SingleThreadPageGate {
     fn advance(&mut self) -> Result<GateEvent, GateError> {
         let deadline = Instant::now() + self.timeout;
         if let Some(site) = self.pending.take() {
-            let original = self.original_byte(site.address)?;
-            let mut stop = self.process.hold()?;
-            stop.write_memory_checked(site.address, &[0xcc], &[original])?;
-            stop.sync_core(remaining(deadline)?)?;
-            let event = stop.single_step_until_event(remaining(deadline)?)?;
-            match event {
-                ProcessEvent::Signal(signal)
-                    if signal.signal == libc::SIGTRAP && signal.code == libc::TRAP_TRACE =>
-                {
-                    let mut stop = self.process.hold()?;
-                    stop.acknowledge_owned_signal(&signal)?;
-                    stop.write_memory_checked(site.address, &[original], &[0xcc])?;
-                    stop.sync_core(remaining(deadline)?)?;
+            // Every site that enters the pending step counts, before its class
+            // chooses between the breakpoint step and a named refusal.
+            self.metrics.single_thread_pending_steps += 1;
+            // The class rule is shared with admission. Only CPUID reaches here
+            // in production: aliased sites are taken by the selected backend.
+            match (
+                site.class,
+                domain::class_has_reference_single_step(site.class),
+            ) {
+                (SiteClass::Cpuid, true) => {
+                    if let Some(event) = self.step_pending_cpuid(site, deadline)? {
+                        return Ok(event);
+                    }
                 }
-                ProcessEvent::Exited { code } => return Ok(GateEvent::Exited(code)),
-                ProcessEvent::Signal(signal) => return self.application_signal(signal),
-                _ => {
+                (
+                    SiteClass::Cpuid
+                    | SiteClass::Rdrand
+                    | SiteClass::Rdseed
+                    | SiteClass::Rdpid
+                    | SiteClass::Rdtsc
+                    | SiteClass::Rdtscp
+                    | SiteClass::Syscall
+                    | SiteClass::Sysenter
+                    | SiteClass::Int80,
+                    _,
+                ) => {
                     return Err(GateError::Refused(
-                        "selected instruction did not produce a native completion stop",
+                        "pending selected step: class lacks reference single-step qualification",
                     ));
                 }
             }
@@ -558,6 +579,46 @@ impl SingleThreadPageGate {
             address: signal.address,
             registers: self.process.read_registers()?,
         })
+    }
+
+    /// Runs the pending CPUID site to an INT3 at `site.address + site.len`,
+    /// never by single-step. `site.len` is the length admission verified
+    /// against the image snapshot; live memory holds the armed guard and is
+    /// never decoded. `Some` is the event that ends this call.
+    fn step_pending_cpuid(
+        &mut self,
+        site: Candidate,
+        deadline: Instant,
+    ) -> Result<Option<GateEvent>, GateError> {
+        let original = self.original_byte(site.address)?;
+        let planted_at =
+            site.address
+                .checked_add(u64::from(site.len))
+                .ok_or(GateError::Refused(
+                    "pending selected step successor overflows",
+                ))?;
+        let mut stop = self.process.hold()?;
+        stop.write_memory_checked(site.address, &[0xcc], &[original])?;
+        stop.sync_core(remaining(deadline)?)?;
+        match step_by_breakpoint(
+            &mut self.process,
+            &mut self.metrics,
+            (site.address, planted_at),
+            "pending selected step: stop is not at its successor trap",
+            deadline,
+        )? {
+            GateBreakpointStep::Completed => {
+                let mut stop = self.process.hold()?;
+                stop.write_memory_checked(site.address, &[original], &[0xcc])?;
+                stop.sync_core(remaining(deadline)?)?;
+                Ok(None)
+            }
+            GateBreakpointStep::NotExecuted(signal) => self.application_signal(signal).map(Some),
+            GateBreakpointStep::Exited(code) => Ok(Some(GateEvent::Exited(code))),
+            GateBreakpointStep::Other => Err(GateError::Refused(
+                "selected instruction did not produce a native completion stop",
+            )),
+        }
     }
 
     fn original_byte(&self, pc: u64) -> Result<u8, GateError> {
@@ -682,3 +743,149 @@ fn control_remaining(deadline: Instant) -> Result<Duration, LaunchError> {
         .filter(|duration| !duration.is_zero())
         .ok_or(LaunchError::Timeout("whole-event deadline"))
 }
+
+/// How one native breakpoint step ended in a single-task gate.
+enum GateBreakpointStep {
+    /// The INT3 at the successor ran: acknowledged, restored with sync-core,
+    /// and the task rewound to the successor with a verified register write.
+    Completed,
+    /// A signal stopped the task at the instruction with its pre-state, so it
+    /// did not run. The successor byte is restored; the signal stays pending.
+    NotExecuted(SignalStop),
+    /// The sole owned task exited and was reaped; its mm took the INT3.
+    Exited(i32),
+    /// Any other event. The successor byte is restored if the task lives.
+    Other,
+}
+
+/// Step by breakpoint for the single-task gates (the pending CPUID step and
+/// the selected backend's CPU instructions): run the one register-only
+/// instruction at `pc` into an INT3 planted at its successor `planted_at`,
+/// never by single-step. The caller has already put the instruction's own
+/// original bytes back and synchronized them.
+///
+/// The successor must lie in a private `r-xp` mapping; the INT3 is written as
+/// one aligned word with readback, then synchronized. The resume is the owned
+/// process's PTRACE_SYSCALL: like PTRACE_CONT it sets no trap flag, and it
+/// keeps the single-task syscall allowlist; a register-only instruction makes
+/// no syscall. The successor byte is restored and read back before any stop is
+/// acted on. Acceptance is the site's RIP test on the trap address minus one,
+/// judged before the rewind; a stop at any other RIP refuses with
+/// `rip_delta_failure`. A successor refusal and an interruption after
+/// retirement are counted in `metrics` through `CountedRefusal::count`.
+/// Errors close the gate; its owner kills the task.
+fn step_by_breakpoint(
+    process: &mut StoppedProcess,
+    metrics: &mut GateMetrics,
+    (pc, planted_at): (u64, u64),
+    rip_delta_failure: &'static str,
+    deadline: Instant,
+) -> Result<GateBreakpointStep, GateError> {
+    let before = process.read_registers()?;
+    let before_xstate = process.read_xstate()?;
+    if before.rip != pc {
+        return Err(GateError::Refused(
+            "native step does not start at its instruction",
+        ));
+    }
+    let maps = process.refresh_mappings()?;
+    if let Err(refusal) = domain::successor_mapping(maps, planted_at) {
+        refusal.count(metrics);
+        return Err(GateError::Refused(refusal.reason()));
+    }
+    let word_addr = planted_at & !7;
+    let saved: [u8; 8] = process
+        .read_memory(word_addr, 8)
+        .ok()
+        .and_then(|word| word.try_into().ok())
+        .ok_or(GateError::Refused(domain::STEP_SUCCESSOR_WORD_UNREADABLE))?;
+    let saved_byte = saved[(planted_at - word_addr) as usize];
+    {
+        let mut stop = process.hold()?;
+        stop.write_memory_checked(planted_at, &[saved_byte], &[0xcc])?;
+        if stop.read_memory(word_addr, 8)? != domain::breakpoint_word(saved, planted_at) {
+            restore_planted(&mut stop, planted_at, saved)?;
+            return Err(GateError::Refused(
+                "native step breakpoint readback mismatch",
+            ));
+        }
+        stop.sync_core(remaining(deadline)?)?;
+    }
+    let event = match resume_planted(process, deadline) {
+        Ok(event) => event,
+        Err(error) => {
+            // A failed resume either terminated the child or left it held.
+            if let Ok(mut stop) = process.hold() {
+                restore_planted(&mut stop, planted_at, saved)?;
+            }
+            return Err(error);
+        }
+    };
+    let signal = match event {
+        ProcessEvent::Signal(signal) => signal,
+        ProcessEvent::Exited { code } => return Ok(GateBreakpointStep::Exited(code)),
+        ProcessEvent::Signaled { .. } => return Ok(GateBreakpointStep::Other),
+        ProcessEvent::SyscallEntry { .. } | ProcessEvent::SyscallExit { .. } => {
+            restore_planted(&mut process.hold()?, planted_at, saved)?;
+            return Ok(GateBreakpointStep::Other);
+        }
+    };
+    let mut stop = process.hold()?;
+    restore_planted(&mut stop, planted_at, saved)?;
+    let registers = stop.read_registers()?;
+    let pre_state_intact = registers == before && stop.read_xstate()? == before_xstate;
+    let verdict = domain::classify_breakpoint_stop(
+        &domain::BreakpointStopFacts {
+            pc,
+            planted_at,
+            signal: Some((signal.signal, signal.code)),
+            rip: registers.rip,
+            orig_rax: registers.orig_rax,
+            pre_state_intact,
+        },
+        rip_delta_failure,
+    );
+    match verdict {
+        domain::BreakpointStep::Completed => {
+            stop.acknowledge_owned_signal(&signal)?;
+            stop.sync_core(remaining(deadline)?)?;
+            let mut rewound = registers;
+            rewound.rip = planted_at;
+            stop.write_registers(&rewound)?;
+            Ok(GateBreakpointStep::Completed)
+        }
+        domain::BreakpointStep::NotExecuted => Ok(GateBreakpointStep::NotExecuted(signal)),
+        domain::BreakpointStep::InterruptedAfterRetirement => {
+            let refusal = domain::CountedRefusal::InterruptedAfterRetirement;
+            refusal.count(metrics);
+            Err(GateError::Refused(refusal.reason()))
+        }
+        domain::BreakpointStep::Refused(reason) => Err(GateError::Refused(reason)),
+    }
+}
+
+fn resume_planted(
+    process: &mut StoppedProcess,
+    deadline: Instant,
+) -> Result<ProcessEvent, GateError> {
+    Ok(process.resume_until_event(remaining(deadline)?)?)
+}
+
+/// Writes the saved successor byte back over the planted INT3 and reads the
+/// whole aligned word back. A failure fails the gate.
+fn restore_planted(
+    stop: &mut crate::SingleThreadStop<'_>,
+    planted_at: u64,
+    saved: [u8; 8],
+) -> Result<(), GateError> {
+    let word_addr = planted_at & !7;
+    let saved_byte = saved[(planted_at - word_addr) as usize];
+    let written = stop.write_memory_checked(planted_at, &[0xcc], &[saved_byte]);
+    if written.is_err() || stop.read_memory(word_addr, 8)? != saved {
+        return Err(GateError::Refused(domain::BREAKPOINT_RESTORE_FAILED));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod breakpoint_step_tests;

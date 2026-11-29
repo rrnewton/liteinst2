@@ -682,16 +682,33 @@ fn actual_nx_gate_requires_owned_fault_before_restoring_permissions() {
     );
     assert_eq!(stopped.read_registers().unwrap().rip, original_rip);
     assert_eq!(stopped.read_xstate().unwrap(), original_xstate);
-    let stepped = signal(
-        stopped
-            .hold()
-            .unwrap()
-            .single_step_until_event(CONTROL_TIMEOUT)
-            .unwrap(),
+    // The CPUID runs to an INT3 planted at its successor, never by single-step:
+    // a single-step trap can be lost (AMD under Hyper-V), and then the UD2 at
+    // the successor would report SIGILL. The trap is checked before the rewind.
+    let successor = original_rip + 2;
+    let mut hold = stopped.hold().unwrap();
+    hold.write_memory_checked(successor, &FIRST_BYTES[2..3], &[0xcc])
+        .unwrap();
+    hold.sync_core(CONTROL_TIMEOUT).unwrap();
+    let trapped = signal(
+        stopped.resume_until_event(CONTROL_TIMEOUT).unwrap(),
         libc::SIGTRAP,
     );
-    assert_eq!(stepped.instruction_pointer, original_rip + 2);
-    assert_eq!(stepped.code, libc::TRAP_TRACE);
+    assert_eq!(trapped.code, libc::SI_KERNEL);
+    assert_eq!(trapped.instruction_pointer, original_rip + 3);
+    let at_trap = stopped.read_registers().unwrap();
+    assert_eq!(at_trap.rip, original_rip + 3);
+    assert_eq!(at_trap.orig_rax, u64::MAX);
+    let mut hold = stopped.hold().unwrap();
+    hold.acknowledge_owned_signal(&trapped).unwrap();
+    hold.write_memory_checked(successor, &[0xcc], &FIRST_BYTES[2..3])
+        .unwrap();
+    hold.sync_core(CONTROL_TIMEOUT).unwrap();
+    let mut rewound = at_trap;
+    rewound.rip = successor;
+    hold.write_registers(&rewound).unwrap();
+    assert_eq!(stopped.read_registers().unwrap(), rewound);
+    assert_eq!(stopped.read_memory(original_rip, 4).unwrap(), FIRST_BYTES);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Narrow owner-thread phase and membership seams for actual admission.
 //! None of these model records substitutes for the native stopped-task proof.
+use super::super::selected::PlantedBreakpoint;
 use super::super::trusted::{
     AdmissionPhase, AdmissionStop, OwnedSignal, TrapExpectation, TrustedIsland, authenticate_trap,
 };
@@ -20,6 +21,18 @@ pub(in crate::linux::remote::dynamic) struct MmMembership {
     pub(in crate::linux::remote::dynamic) tgid: i32,
     pub(in crate::linux::remote::dynamic) tids: BTreeSet<i32>,
     pub(in crate::linux::remote::dynamic) candidate: ExclusionCandidate,
+}
+
+/// How the one original execution permit resumes its task. PTRACE_CONT is
+/// reachable only as `Breakpoint`, which consumes the plant's token, so a
+/// CONT without a planted, read-back INT3 cannot be requested.
+pub(in crate::linux::remote::dynamic::owner) enum ResumeMode {
+    /// PTRACE_SYSCALL, for an original syscall's native ENTRY/EXIT stops.
+    Syscall,
+    /// PTRACE_SINGLESTEP, for the qualified collateral MOV and raw callers.
+    Step,
+    /// PTRACE_CONT into the INT3 planted at a class instruction's successor.
+    Breakpoint(PlantedBreakpoint),
 }
 
 impl NativeLifecycle {
@@ -568,28 +581,56 @@ impl NativeLifecycle {
     }
 
     /// # Safety
-    /// This is the one-invocation original execution permit, separate from any
-    /// publication lease. The frontend proved exact original bytes and RX,
-    /// complete held sibling membership, allowed instruction/syscall policy,
-    /// and a closed original-release/rearm interlock. It must not reuse the
-    /// permit after any unexpected stop or count it as a completed instruction.
+    /// As `begin_admission_original_mode`. A raw request can name only
+    /// PTRACE_SINGLESTEP or PTRACE_SYSCALL; PTRACE_CONT needs a planted token.
     pub(in crate::linux::remote::dynamic) unsafe fn begin_admission_original(
         &mut self,
         owner: &mut Owner,
         stop: &AdmissionStop,
         request: libc::c_uint,
     ) -> Result<(), LaunchError> {
-        if !matches!(request, libc::PTRACE_SINGLESTEP | libc::PTRACE_SYSCALL) {
-            return Err(LaunchError::Invalid(
-                "invalid selected original resume mode",
-            ));
-        }
+        let mode = match request {
+            libc::PTRACE_SINGLESTEP => ResumeMode::Step,
+            libc::PTRACE_SYSCALL => ResumeMode::Syscall,
+            _ => {
+                return Err(LaunchError::Invalid(
+                    "invalid selected original resume mode",
+                ));
+            }
+        };
+        // SAFETY: the caller supplies this permit's contract unchanged.
+        unsafe { self.begin_admission_original_mode(owner, stop, mode) }
+    }
+
+    /// # Safety
+    /// This is the one-invocation original execution permit, separate from any
+    /// publication lease. The frontend proved exact original bytes and RX,
+    /// complete held sibling membership, allowed instruction/syscall policy,
+    /// and a closed original-release/rearm interlock. It must not reuse the
+    /// permit after any unexpected stop or count it as a completed instruction.
+    /// A breakpoint mode consumes its token: it must be bound to this stop's
+    /// task and sequence, with the task at its instruction and the INT3 live.
+    pub(in crate::linux::remote::dynamic::owner) unsafe fn begin_admission_original_mode(
+        &mut self,
+        owner: &mut Owner,
+        stop: &AdmissionStop,
+        mode: ResumeMode,
+    ) -> Result<(), LaunchError> {
         self.require_admission_stop(stop)?;
         if self.admission_interrupt_credit(stop.token.tid)? != 0 {
             return Err(LaunchError::Invalid(
                 "original execution retains interrupt uncertainty",
             ));
         }
+        let request = match &mode {
+            ResumeMode::Syscall => libc::PTRACE_SYSCALL,
+            ResumeMode::Step => libc::PTRACE_SINGLESTEP,
+            ResumeMode::Breakpoint(token) => {
+                token.check_permit(stop.token.tid, stop.token.sequence)?;
+                token.require_live()?;
+                libc::PTRACE_CONT
+            }
+        };
         let result = (|| {
             recorded(
                 self.registry
