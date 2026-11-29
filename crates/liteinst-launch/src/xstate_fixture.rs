@@ -3,6 +3,11 @@
 //! Xeon 8573C, XCR0 0xe7). They differ only in XSTATE_BV bit 0 (02 vs 03),
 //! with x87 at its initial configuration in both. The rows are the same
 //! file liteinst's own equality tests read.
+//!
+//! Packaging limit: this test-only module includes a file OUTSIDE this
+//! crate (the root crate's src/trampoline). That is safe while CI packages
+//! only the root crate. If liteinst-launch is ever published, copy the
+//! fixture into this crate first, or its packaged unit tests will not build.
 
 const COPY7: &str = include_str!("../../../src/trampoline/xstate_semantic_eq_copy7.txt");
 

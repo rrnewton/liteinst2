@@ -1,6 +1,15 @@
 //! Pure ABI/equality controls, without native binding or outcome authority.
 use super::*;
 
+use crate::lifecycle::{LifecycleRegistry, Limits};
+use crate::linux::remote::dynamic::admission::RuntimePendingToken;
+use crate::linux::remote::dynamic::owner::admission::census::{
+    ExecutionId, Limits as CensusLimits, ObservedStop, OriginKind, ResumeCensus, StopPhase,
+    initial_runtime_origin_charge,
+};
+use crate::linux::remote::dynamic::owner::admission::runtime_capture::SourceWindowId;
+use liteinst::contracts::{CodeIdentity, SourceIdentity};
+
 fn state() -> TaskStateSnapshot {
     let mut registers: RegisterSnapshot =
         unsafe { std::mem::zeroed::<libc::user_regs_struct>() }.into();
@@ -178,4 +187,130 @@ fn runtime_kernel_entry_xstate_uses_the_canonical_equality() {
     // Raw-identical but not modelled: refused with the named reason.
     let compacted = crate::xstate_fixture::with_xcomp(&b);
     invalid(entry_xstate(&compacted, &compacted), "nonzero XCOMP_BV");
+}
+
+const ENTRY_PC: u64 = 0x401000;
+const ENTRY_SESSION: u64 = 191;
+const ENTRY_TID: i32 = 101;
+
+type EntrySite = (RuntimeKernelIdentity, TaskStateSnapshot, DynamicEvent, TaskStateSnapshot);
+
+/// The ENTRY site end to end: a synthetic getpid identity over a real
+/// census origin (the census tests' constructor), its syscall-ENTRY event,
+/// and the before and actual states `entry_state` compares. Only the two
+/// xstate images vary; everything else matches, so a refusal can only come
+/// from the xstate compare.
+fn entry_site(before_xstate: Vec<u8>, actual_xstate: Vec<u8>) -> EntrySite {
+    let registry = LifecycleRegistry::new(Limits::default(), ENTRY_TID, ENTRY_PC).unwrap();
+    let task = registry.task(registry.root_task()).unwrap();
+    let stop = crate::linux::remote::dynamic::DynamicStop {
+        session: ENTRY_SESSION,
+        sequence: 10,
+        tid: ENTRY_TID,
+        task: Some(task.id),
+    };
+    let dynamic_task = crate::linux::remote::dynamic::DynamicTask {
+        task: task.id,
+        process: task.process,
+        address_space: task.address_space,
+        generation: 0,
+    };
+    let mut registers = state().registers;
+    registers.rip = ENTRY_PC;
+    let observed = ObservedStop {
+        token: stop.clone(),
+        task: dynamic_task,
+        logical_pc: ENTRY_PC,
+        registers,
+        xstate: vec![0x5a; 832],
+        signal_mask: 0x200,
+        phase: StopPhase::UserCheckpoint,
+        signal: None,
+    };
+    let limits = CensusLimits {
+        epochs: 32,
+        source_fact_bytes: 64 * 1024 * 1024,
+        reports: 64,
+        origins: 64,
+        witnesses: 128,
+        plan_history: 64,
+    };
+    let space = dynamic_task.address_space;
+    let mut resume = ResumeCensus::new(ENTRY_SESSION, space, 0, limits).unwrap();
+    let charge = initial_runtime_origin_charge(64 * 1024).unwrap();
+    let slot = resume.reserve(charge).unwrap();
+    let origin = resume
+        .insert(slot, OriginKind::CurrentHeldPc, ENTRY_PC, observed)
+        .unwrap();
+    resume.finish_reservation(slot).unwrap();
+    let arguments = [0x123, 2, 3, 8, 6, 7];
+    let identity = RuntimeKernelIdentity::synthetic_for_census(
+        RuntimePendingToken {
+            stop: stop.clone(),
+            task: dynamic_task,
+            generation: liteinst_admission::Generation(0),
+            mapping: liteinst_admission::MappingId(17),
+            window: 2,
+            pc: ENTRY_PC,
+            invocation: 1,
+        },
+        SourceWindowId::synthetic_for_test(
+            CodeIdentity {
+                source: SourceIdentity([0x31; 32]),
+                mapping: 17,
+                generation: 0,
+            },
+            2,
+        ),
+        origin,
+        ExecutionId::from_owner(ENTRY_SESSION, 1).unwrap(),
+        RuntimeKernelOperation::Getpid,
+        arguments,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    let event = DynamicEvent {
+        tid: ENTRY_TID,
+        task: Some(dynamic_task),
+        kind: DynamicEventKind::SyscallEntry {
+            number: identity.number(),
+            arguments,
+        },
+        stop: Some(crate::linux::remote::dynamic::DynamicStop {
+            sequence: 11,
+            ..stop
+        }),
+    };
+    let before = TaskStateSnapshot {
+        registers,
+        xstate: before_xstate,
+        mask: 0x200,
+    };
+    let actual = TaskStateSnapshot {
+        registers: entry_registers(registers, identity.next_pc(), identity.number()),
+        xstate: actual_xstate,
+        mask: 0x200,
+    };
+    (identity, before, event, actual)
+}
+
+#[test]
+fn runtime_kernel_entry_state_compares_xstate_at_the_site() {
+    let (a, b) = crate::xstate_fixture::copy7_images();
+    // The real record: XSTATE_BV bit 0 differs, x87 at init in both.
+    let (identity, before, event, actual) = entry_site(a, b.clone());
+    entry_state(&identity, &before, &event, &actual).unwrap();
+    // A real x87 difference with its BV bit set in both images.
+    let changed = crate::xstate_fixture::with_fcw(&b, 0x027f);
+    let (identity, before, event, actual) = entry_site(b.clone(), changed);
+    invalid(
+        entry_state(&identity, &before, &event, &actual),
+        "runtime kernel original ENTRY xstate differs",
+    );
+    // Raw-identical but not modelled: refused with the named reason.
+    let compacted = crate::xstate_fixture::with_xcomp(&b);
+    let (identity, before, event, actual) = entry_site(compacted.clone(), compacted);
+    invalid(
+        entry_state(&identity, &before, &event, &actual),
+        "nonzero XCOMP_BV",
+    );
 }

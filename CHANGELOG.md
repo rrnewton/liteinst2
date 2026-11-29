@@ -67,7 +67,8 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
     vocabulary. This crate does not yet install a seccomp runtime.
     (commit `7f3f7945`)
 - `liteinst`: `SavedExtendedStateLayout::xstate_semantic_eq`, which compares two
-  saved XSAVE images by restoration semantics. Inputs it cannot compare
+  saved XSAVE images architecturally (its rule is in the Changed entry below,
+  which tightens it). Inputs it cannot compare
   exactly (compacted, supervisor-state, unknown or malformed) return
   `NotComparable`. (commit `a99088d7`)
 - `liteinst-x86`: an opt-in `instr-info` feature with descriptive register,
@@ -85,9 +86,11 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   across a fork, including the newly forked child; when it checks trusted
   restore, setup and interruption snapshots; and around natively executed
   selected instructions and at a selected syscall's entry. Registers, signal
-  masks and all other extended-state comparisons, including the runtime
-  runner's control checks, stay raw. A `NotComparable` result is refused with
-  its named reason. (commits `a99088d7`, `f1976928`, `c5c395c3`, `b34c217c`)
+  masks and the other extended-state comparisons stay raw, except the runtime
+  runner's control checks and the runtime kernel runner's ENTRY check, which
+  the `liteinst-launch` entry below converts. A `NotComparable` result is
+  refused with its named reason. (commits `a99088d7`, `f1976928`, `c5c395c3`,
+  `b34c217c`)
 - `liteinst`: `xstate_semantic_eq` is stricter. Every byte except `XSTATE_BV`
   must be equal, including bytes XRSTOR never loads: a component's area when
   its bit is clear in both images, the gaps between components, and the tail.
@@ -100,8 +103,7 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   for the standard form only. Every existing caller compares kernel `ptrace`
   images, which fill those areas with initial values, so the only pair they
   can newly refuse is an SSE-bit difference with a non-default MXCSR, which a
-  kernel saving with XSAVEC or XSAVES never produces (sections 13.10 and
-  13.11).
+  fresh XSAVEC or XSAVES save never produces (sections 13.10 and 13.11).
 - `liteinst-launch`: the runtime runner's control checks (`control_unchanged`,
   `control_after_step`) and the runtime kernel runner's syscall ENTRY check
   now compare extended state with `xstate_semantic_eq` instead of raw bytes,
