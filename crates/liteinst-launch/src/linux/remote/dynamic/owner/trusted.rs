@@ -51,7 +51,11 @@ pub(in crate::linux::remote::dynamic) enum AdmissionPhase {
     Guard,
     /// A private stop after exact application-state restoration.
     Restored,
-    /// An authenticated CPU SINGLESTEP trap after the original selected instruction.
+    /// An authenticated trap right after one original instruction: either a
+    /// ptrace single-step (TRAP_TRACE; collateral MOVs and the runtime runners)
+    /// or, for a selected class instruction, the INT3 planted at its successor
+    /// (SI_KERNEL), rewound to the successor. The admission owner accepts each
+    /// stop's own code only, chosen by its retained completion evidence.
     NativeCompleted,
 }
 

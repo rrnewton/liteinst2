@@ -6,17 +6,25 @@
 use super::kernel_journal::{
     KernelAttemptHandle, KernelAttemptId, KernelReleasePhase, KernelStateSlot,
 };
+use super::lifecycle::admission::ResumeMode;
 use super::trusted::{AdmissionPhase, AdmissionStop, TaskStateSnapshot, TrustedIsland};
 use super::*;
+use crate::gate::domain::{
+    BreakpointStep, BreakpointStopFacts, CountedRefusal, classify_breakpoint_stop,
+    operation_steps_by_breakpoint, successor_mapping,
+};
 use crate::lifecycle::TaskId;
 use crate::selected::{Operation, SelectedInput, SyscallAbi, SyscallAliases};
 use crate::trap_coverage::{TrapGuard, TrapGuardRole};
 use iced_x86::Register;
 
+#[cfg(test)]
+mod breakpoint_tests;
 mod exec;
 pub(in crate::linux::remote::dynamic::owner) use exec::{
     ExecExitReady, ExecInvocation, ExecObservation, ExecRelease, ExecTransition, execute_exec,
 };
+pub(in crate::linux::remote::dynamic::owner) use planted::PlantedBreakpoint;
 
 /// Fail-closed semantic xstate check for live-vs-live authentication:
 /// `NotComparable` and `Different` both refuse, with the helper's named
@@ -61,7 +69,19 @@ pub(in crate::linux::remote::dynamic) struct OriginalCompletion {
 }
 
 pub(in crate::linux::remote::dynamic) enum OriginalEvidence {
-    CpuTrace { raw: [u8; 128] },
+    CpuTrace {
+        raw: [u8; 128],
+    },
+    /// A class instruction run to the INT3 planted at its successor: the trap's
+    /// raw siginfo, the planted address, and the trap RIP and orig_rax, all
+    /// read before the rewind. Completion re-derives the successor from the
+    /// record's own instruction.
+    CpuBreakpoint {
+        raw: [u8; 128],
+        planted_at: u64,
+        trap_rip: u64,
+        orig_rax: u64,
+    },
     Syscall(Box<OriginalSyscallEvidence>),
 }
 
@@ -99,14 +119,18 @@ pub(in crate::linux::remote::dynamic) struct OriginalEvent {
 /// clone is supported here. TF/RF provenance at inserted guards is certified by
 /// the frontend's unchanged entry contract. Every returned event/continuation
 /// must be independently rearmed before any original release.
+///
+/// A breakpoint-step refusal that a gate metric counts is also reported, typed,
+/// in `counted`; the returned error carries only its name.
 pub(in crate::linux::remote::dynamic) unsafe fn execute(
     owner: &mut Owner,
     native: &mut lifecycle::NativeLifecycle,
     island: &TrustedIsland,
     invocation: OriginalInvocation<'_>,
     until: Instant,
+    counted: &mut Option<CountedRefusal>,
 ) -> Result<OriginalOutcome, LaunchError> {
-    let result = execute_inner(owner, native, island, invocation, None, until);
+    let result = execute_inner(owner, native, island, invocation, None, counted, until);
     if let Err(error) = &result {
         owner
             .kernel_journal
@@ -168,7 +192,17 @@ pub(in crate::linux::remote::dynamic::owner) unsafe fn execute_mapping(
                 "mapping window lacks one native64 original syscall",
             ));
         }
-        execute_inner(owner, native, island, invocation, Some(observation), until)
+        // A mapping syscall plants no breakpoint, so nothing here is counted.
+        let mut counted = None;
+        execute_inner(
+            owner,
+            native,
+            island,
+            invocation,
+            Some(observation),
+            &mut counted,
+            until,
+        )
     })();
     if let Err(error) = &result {
         owner
@@ -186,6 +220,7 @@ fn execute_inner(
     island: &TrustedIsland,
     invocation: OriginalInvocation<'_>,
     observation: Option<&mut dyn MappingObservation>,
+    counted: &mut Option<CountedRefusal>,
     until: Instant,
 ) -> Result<OriginalOutcome, LaunchError> {
     owner.time_left(until, "native selected invocation")?;
@@ -328,18 +363,44 @@ fn execute_inner(
             )?;
         }
         owner.time_left(until, "native selected invocation")?;
+        // Every non-syscall operation is a register-only class instruction. It
+        // runs to an INT3 planted at its successor, never by single-step: on
+        // AMD under Hyper-V a single-step trap can be lost.
+        let planted = if syscall {
+            None
+        } else {
+            if !operation_steps_by_breakpoint(instruction.operation()) {
+                return Err(LaunchError::Invalid(
+                    "native selected operation has no breakpoint step",
+                ));
+            }
+            // The successor precondition is the one check shared with the
+            // gates. Its typed refusal goes to the caller's gate counter.
+            let maps = read_maps(current.token.tid)?;
+            if let Err(refusal) = successor_mapping(&maps, instruction.next_pc()) {
+                *counted = Some(refusal);
+                return Err(LaunchError::Invalid(refusal.reason()));
+            }
+            let token = planted::plant(&current, instruction.logical_pc(), instruction.next_pc())?;
+            // Defence in depth, inert by construction: `plant` set planted_at
+            // from this same next_pc, so this check cannot fail today. It keeps
+            // a future plant site from binding a token to another address.
+            token.check_successor(instruction.next_pc())?;
+            Some(token)
+        };
+        // The scope restores the successor on every path, an early return too.
+        // It may skip that only when the task dies as the sole task of its mm.
+        let sole_task = siblings.is_empty();
+        let scope = planted.as_ref().map(|token| token.scope(sole_task));
+        let mode = match planted {
+            Some(token) => ResumeMode::Breakpoint(token),
+            None => ResumeMode::Syscall,
+        };
         // SAFETY: the outer caller supplied the exact original permit; all
-        // native membership/source/state checks above hold at this release.
+        // native membership/source/state checks above hold at this release. A
+        // breakpoint token is bound to this stop and to this successor.
         unsafe {
-            native.begin_admission_original(
-                owner,
-                &current,
-                if syscall {
-                    libc::PTRACE_SYSCALL
-                } else {
-                    libc::PTRACE_SINGLESTEP
-                },
-            )?;
+            native.begin_admission_original_mode(owner, &current, mode)?;
         }
         if let Some(handle) = invocation.journal {
             owner.kernel_journal.release_succeeded(
@@ -348,7 +409,25 @@ fn execute_inner(
                 &current.token,
             )?;
         }
-        let outcome = if syscall {
+        let validate = |after: &RegisterSnapshot| {
+            input
+                .validate_native_completion(after)
+                .map(|_| ())
+                .map_err(|_| {
+                    LaunchError::Invalid("native selected full register completion differs")
+                })
+        };
+        let outcome = if let Some(scope) = scope {
+            run_cpu_breakpoint(
+                owner,
+                native,
+                (&current, &saved),
+                scope,
+                counted,
+                until,
+                validate,
+            )?
+        } else {
             run_syscall(
                 owner,
                 native,
@@ -357,15 +436,6 @@ fn execute_inner(
                 observation,
                 until,
             )?
-        } else {
-            run_cpu(owner, native, &current, &saved, until, |after| {
-                input
-                    .validate_native_completion(after)
-                    .map(|_| ())
-                    .map_err(|_| {
-                        LaunchError::Invalid("native selected full register completion differs")
-                    })
-            })?
         };
         verify_siblings(owner, native, &siblings)?;
         // The caller has not yet rearmed these bytes. Unexpected changes do not
@@ -479,8 +549,9 @@ pub(in crate::linux::remote::dynamic) unsafe fn execute_collateral(
         owner.time_left(until, "native collateral invocation")?;
         // SAFETY: caller supplies the exact collateral-only permit; source,
         // complete native hold and before-state were independently checked.
+        // A qualified immediate MOV is never intercepted; it keeps SINGLESTEP.
         unsafe {
-            native.begin_admission_original(owner, &current, libc::PTRACE_SINGLESTEP)?;
+            native.begin_admission_original_mode(owner, &current, ResumeMode::Step)?;
         }
         let outcome = run_cpu(owner, native, &current, before, until, |after| {
             if *after != expected {
@@ -669,6 +740,340 @@ fn run_cpu(
             "selected CPU instruction has an unresolved lifecycle event",
         ))?;
     retained_event(owner, native, event, Vec::new())
+}
+
+/// One stop after the PTRACE_CONT into the INT3 planted at the successor of a
+/// selected class instruction. The planted word is restored and read back
+/// before any stop is acted on. The accepted stop is SIGTRAP with SI_KERNEL at
+/// the successor plus one with orig_rax -1: the RIP-delta check on the trap
+/// address minus one, judged before the rewind. Every other stop is classified
+/// by its RIP. The rewind is a register write with readback; the complete
+/// register, mask and xstate checks then run on the rewound state. A counted
+/// refusal is also reported, typed, in `counted`.
+fn run_cpu_breakpoint(
+    owner: &mut Owner,
+    native: &mut lifecycle::NativeLifecycle,
+    original: (&AdmissionStop, &TaskStateSnapshot),
+    mut scope: planted::BreakpointScope,
+    counted: &mut Option<CountedRefusal>,
+    until: Instant,
+    validate: impl FnOnce(&RegisterSnapshot) -> Result<(), LaunchError>,
+) -> Result<OriginalOutcome, LaunchError> {
+    let (current, before) = original;
+    let (tid, status) = owner.wait_raw(until, "native selected CPU completion")?;
+    if tid != current.token.tid {
+        return Err(LaunchError::Invalid(
+            "sibling event during native selected CPU instruction",
+        ));
+    }
+    if !libc::WIFSTOPPED(status) {
+        // An exit or kill status, already reaped. The planted text went with
+        // the task only if it was the sole task of its mm; otherwise the
+        // restore must succeed, or the session closes.
+        scope.after_terminal()?;
+        let event =
+            native
+                .observe_admission_other(owner, tid, status)?
+                .ok_or(LaunchError::Invalid(
+                    "selected CPU instruction has an unresolved lifecycle event",
+                ))?;
+        return retained_event(owner, native, event, Vec::new());
+    }
+    scope.finish()?;
+    let planted_at = scope.planted_at();
+    let mut raw = [0_u8; 128];
+    let signal = if status >> 16 == 0 {
+        ptrace(libc::PTRACE_GETSIGINFO, tid, 0, raw.as_mut_ptr() as usize)?;
+        let info = DynamicSignalInfo { raw };
+        Some((info.signal(), info.code()))
+    } else {
+        None
+    };
+    let registers = read_registers(tid)?;
+    let pre_state_intact = registers.rip == before.registers.rip && same_pre_state(tid, before)?;
+    let verdict = classify_breakpoint_stop(
+        &BreakpointStopFacts {
+            pc: before.registers.rip,
+            planted_at,
+            signal,
+            rip: registers.rip,
+            orig_rax: registers.orig_rax,
+            pre_state_intact,
+        },
+        "native selected full register completion differs",
+    );
+    match verdict {
+        BreakpointStep::Completed => {}
+        BreakpointStep::NotExecuted => {
+            // The signal arrived before the instruction ran: the existing
+            // signal-before-execution handling, with the text restored.
+            let event =
+                native
+                    .observe_admission_other(owner, tid, status)?
+                    .ok_or(LaunchError::Invalid(
+                        "selected CPU instruction has an unresolved lifecycle event",
+                    ))?;
+            return retained_event(owner, native, event, Vec::new());
+        }
+        BreakpointStep::InterruptedAfterRetirement => {
+            let refusal = CountedRefusal::InterruptedAfterRetirement;
+            *counted = Some(refusal);
+            return Err(LaunchError::Invalid(refusal.reason()));
+        }
+        BreakpointStep::Refused(reason) => return Err(LaunchError::Invalid(reason)),
+    }
+    let mut rewound = registers;
+    rewound.rip = planted_at;
+    set_registers(tid, &rewound)?;
+    if read_registers(tid)? != rewound {
+        return Err(LaunchError::Invalid("native step rewind did not verify"));
+    }
+    let after = TaskStateSnapshot::read(tid)?;
+    validate(&after.registers)?;
+    if after.mask != before.mask {
+        return Err(LaunchError::Invalid(
+            "native selected CPU changed XSTATE or signal mask",
+        ));
+    }
+    require_xstate_semantic_eq(
+        &after.xstate,
+        &before.xstate,
+        "native selected CPU changed XSTATE or signal mask",
+    )?;
+    let stop = native.finish_admission_execution(
+        tid,
+        after.registers.rip,
+        AdmissionPhase::NativeCompleted,
+    )?;
+    Ok(OriginalOutcome::Completed(Box::new(OriginalCompletion {
+        stop,
+        state: after,
+        evidence: OriginalEvidence::CpuBreakpoint {
+            raw,
+            planted_at,
+            trap_rip: registers.rip,
+            orig_rax: registers.orig_rax,
+        },
+        events: Vec::new(),
+        newborns: Vec::new(),
+    })))
+}
+
+/// Whether the stopped task still holds the complete recorded pre-state:
+/// every register and the mask exactly, and the xstate by restoration
+/// semantics, as the completion checks compare it.
+fn same_pre_state(tid: i32, before: &TaskStateSnapshot) -> Result<bool, LaunchError> {
+    use liteinst::trampoline::{SavedExtendedStateLayout, XstateSemanticEq};
+    let now = TaskStateSnapshot::read(tid)?;
+    if now.registers != before.registers || now.mask != before.mask {
+        return Ok(false);
+    }
+    Ok(matches!(
+        SavedExtendedStateLayout::xstate_semantic_eq(&now.xstate, &before.xstate),
+        XstateSemanticEq::Equal
+    ))
+}
+
+/// Step by breakpoint for the native selected CPU path. `PlantedBreakpoint`'s
+/// fields, and so its constructor, are private to this module: only `plant`
+/// makes one, after the caller's successor precondition, with an aligned word
+/// write and readback. It is neither Clone nor Copy, and `ResumeMode::Breakpoint`
+/// takes it by value, so one plant releases at most one PTRACE_CONT. The text
+/// write is PTRACE_POKEDATA, which writes the private r-x page (FOLL_FORCE).
+mod planted {
+    use super::*;
+    use crate::gate::domain::{
+        BREAKPOINT_RESTORE_FAILED, STEP_SUCCESSOR_WORD_UNREADABLE, breakpoint_word,
+    };
+
+    /// The INT3 planted at a selected class instruction's successor, bound to
+    /// the permit's task and stop sequence, the instruction and the saved byte.
+    pub(in crate::linux::remote::dynamic::owner) struct PlantedBreakpoint {
+        tid: i32,
+        sequence: u64,
+        pc: u64,
+        planted_at: u64,
+        word_addr: u64,
+        saved_word: [u8; 8],
+        saved_byte: u8,
+    }
+
+    impl PlantedBreakpoint {
+        /// The restore scope, armed until `finish` or `after_terminal`.
+        /// `sole_task` says the stepped task is the only task of its mm.
+        pub(super) fn scope(&self, sole_task: bool) -> BreakpointScope {
+            BreakpointScope {
+                tid: self.tid,
+                planted_at: self.planted_at,
+                word_addr: self.word_addr,
+                saved_word: self.saved_word,
+                saved_byte: self.saved_byte,
+                sole_task,
+                armed: true,
+            }
+        }
+
+        /// The binding to the permit's instruction: its successor, which the
+        /// caller reads from the instruction, never from this token.
+        pub(super) fn check_successor(&self, next_pc: u64) -> Result<(), LaunchError> {
+            if self.planted_at != next_pc {
+                return Err(LaunchError::Invalid(
+                    "native step breakpoint token is bound to another address",
+                ));
+            }
+            Ok(())
+        }
+
+        /// The binding to the permit's task and stop. A token planted at an
+        /// earlier stop of the same task is stale once that stop has ended.
+        pub(in crate::linux::remote::dynamic::owner) fn check_permit(
+            &self,
+            tid: i32,
+            sequence: u64,
+        ) -> Result<(), LaunchError> {
+            if self.tid != tid {
+                return Err(LaunchError::Invalid(
+                    "native step breakpoint token is bound to another task",
+                ));
+            }
+            if self.sequence != sequence {
+                return Err(LaunchError::Invalid(
+                    "native step breakpoint token is stale",
+                ));
+            }
+            Ok(())
+        }
+
+        /// The live half of the binding: the task is at the token's
+        /// instruction and the aligned word still holds exactly the INT3.
+        pub(in crate::linux::remote::dynamic::owner) fn require_live(
+            &self,
+        ) -> Result<(), LaunchError> {
+            let planted = breakpoint_word(self.saved_word, self.planted_at);
+            if read_registers(self.tid)?.rip != self.pc
+                || read_memory(self.tid, self.word_addr, 8)? != planted
+            {
+                return Err(LaunchError::Invalid(
+                    "native step breakpoint is not planted at its instruction",
+                ));
+            }
+            Ok(())
+        }
+
+        /// A token no plant made, for the binding unit tests only. Nothing is
+        /// ever written or resumed with it.
+        #[cfg(test)]
+        pub(super) fn fake_for_test(tid: i32, sequence: u64, pc: u64, planted_at: u64) -> Self {
+            Self {
+                tid,
+                sequence,
+                pc,
+                planted_at,
+                word_addr: planted_at & !7,
+                saved_word: [0x90; 8],
+                saved_byte: 0x90,
+            }
+        }
+    }
+
+    /// Restores the saved successor word on every path: `finish` before a stop
+    /// is acted on, `Drop` on an early return or an unwind. A failed `finish`
+    /// is an error, which closes the session; `Drop` cannot report one, and
+    /// runs only on paths that already fail.
+    pub(super) struct BreakpointScope {
+        tid: i32,
+        planted_at: u64,
+        word_addr: u64,
+        saved_word: [u8; 8],
+        saved_byte: u8,
+        sole_task: bool,
+        armed: bool,
+    }
+
+    impl BreakpointScope {
+        pub(super) fn planted_at(&self) -> u64 {
+            self.planted_at
+        }
+
+        /// Writes the saved word back and reads it back, once.
+        pub(super) fn finish(&mut self) -> Result<(), LaunchError> {
+            self.armed = false;
+            self.restore()
+        }
+
+        /// The stepped task was reaped with an exit or kill status. As the
+        /// sole task of its mm its text went with it, so nothing is restored;
+        /// otherwise the mm lives on and the restore must succeed.
+        pub(super) fn after_terminal(&mut self) -> Result<(), LaunchError> {
+            if self.sole_task {
+                self.armed = false;
+                return Ok(());
+            }
+            self.finish()
+        }
+
+        fn restore(&self) -> Result<(), LaunchError> {
+            let failed = || LaunchError::Invalid(BREAKPOINT_RESTORE_FAILED);
+            let address = self.word_addr as usize;
+            let word = u64::from_ne_bytes(self.saved_word) as usize;
+            ptrace(libc::PTRACE_POKEDATA, self.tid, address, word).map_err(|_| failed())?;
+            let offset = (self.planted_at - self.word_addr) as usize;
+            let back = read_memory(self.tid, self.word_addr, 8).map_err(|_| failed())?;
+            if back != self.saved_word || back[offset] != self.saved_byte {
+                return Err(failed());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for BreakpointScope {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = self.restore();
+            }
+        }
+    }
+
+    /// Peeks the aligned word holding `planted_at` (the caller has already
+    /// passed the successor mapping, and alignment keeps the word inside it),
+    /// patches that byte to INT3, pokes the word and reads it back. A failed
+    /// write or readback puts the saved word back.
+    pub(super) fn plant(
+        current: &AdmissionStop,
+        pc: u64,
+        planted_at: u64,
+    ) -> Result<PlantedBreakpoint, LaunchError> {
+        let tid = current.token.tid;
+        let word_addr = planted_at & !7;
+        let saved_word: [u8; 8] = read_memory(tid, word_addr, 8)
+            .ok()
+            .and_then(|word| word.try_into().ok())
+            .ok_or(LaunchError::Invalid(STEP_SUCCESSOR_WORD_UNREADABLE))?;
+        let patched = breakpoint_word(saved_word, planted_at);
+        let token = PlantedBreakpoint {
+            tid,
+            sequence: current.token.sequence,
+            pc,
+            planted_at,
+            word_addr,
+            saved_word,
+            saved_byte: saved_word[(planted_at - word_addr) as usize],
+        };
+        let word = u64::from_ne_bytes(patched) as usize;
+        let failed = if ptrace(libc::PTRACE_POKEDATA, tid, word_addr as usize, word).is_err() {
+            Some("native step breakpoint write failed")
+        } else if read_memory(tid, word_addr, 8).ok().as_deref() != Some(&patched[..]) {
+            Some("native step breakpoint readback mismatch")
+        } else {
+            None
+        };
+        if let Some(reason) = failed {
+            // The task is held, so the restore is required whatever the mm.
+            token.scope(false).finish()?;
+            return Err(LaunchError::Invalid(reason));
+        }
+        Ok(token)
+    }
 }
 
 fn next_syscall_event(

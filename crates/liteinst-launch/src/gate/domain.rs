@@ -474,7 +474,7 @@ fn prepare_admission_geometry(
                 {
                     return Err(GateError::Refused("selected decode differs from scan"));
                 }
-            } else if site.class != liteinst_admission::scan::SiteClass::Cpuid {
+            } else if !class_has_reference_single_step(site.class) {
                 return Err(GateError::Refused(
                     "selected class lacks reference single-step qualification",
                 ));
@@ -699,6 +699,200 @@ pub(crate) fn qualify_collateral(guard: &TrapGuard) -> Result<(), GateError> {
         ));
     }
     Ok(())
+}
+
+/// The one rule for which selected classes have a qualified reference native
+/// step: CPUID only. Admission without aliases and the single-thread pending
+/// step both use it, each with its own refusal text. The match is exhaustive,
+/// so a new class must choose its path here.
+pub(crate) fn class_has_reference_single_step(class: liteinst_admission::scan::SiteClass) -> bool {
+    use liteinst_admission::scan::SiteClass;
+    match class {
+        SiteClass::Cpuid => true,
+        SiteClass::Rdrand
+        | SiteClass::Rdseed
+        | SiteClass::Rdpid
+        | SiteClass::Rdtsc
+        | SiteClass::Rdtscp
+        | SiteClass::Syscall
+        | SiteClass::Sysenter
+        | SiteClass::Int80 => false,
+    }
+}
+
+// Step by breakpoint. CPUID, RDRAND, RDSEED, RDPID, RDTSC and RDTSCP are never
+// single-stepped: on AMD under Hyper-V the single-step trap can be lost.
+// The instruction runs to an INT3 planted at its successor instead. These are
+// the owner-independent parts shared by the native owner and the gates.
+
+/// A stop at the successor: the instruction retired, then a signal stopped
+/// the task before the planted INT3 ran. Not executed, and not completed.
+pub(crate) const STEP_INTERRUPTED_AFTER_RETIREMENT: &str =
+    "native step interrupted after retirement";
+/// The saved successor word could not be written back and read back.
+pub(crate) const BREAKPOINT_RESTORE_FAILED: &str = "breakpoint restore failed";
+/// The successor's aligned word could not be read after its mapping passed.
+pub(crate) const STEP_SUCCESSOR_WORD_UNREADABLE: &str = "native step successor word unreadable";
+
+/// Which part of the successor precondition failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SuccessorRefusal {
+    /// No mapping holds the successor.
+    NotMapped,
+    /// A write into a shared mapping would reach other processes.
+    Shared,
+    /// The successor page is not executable, for example still gated NX.
+    NotExecutable,
+    /// Executable, but not exactly private `r-xp`.
+    NotRx,
+}
+
+impl SuccessorRefusal {
+    /// The refusal's name.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::NotMapped => "native step successor not mapped",
+            Self::Shared => "native step successor in shared mapping",
+            Self::NotExecutable => "native step successor page not executable",
+            Self::NotRx => "native step successor mapping not r-xp",
+        }
+    }
+}
+
+/// A named breakpoint-step refusal that a gate metric counts. The variant is
+/// the typed signal carried to the counter; no refusal text is compared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CountedRefusal {
+    /// The successor precondition failed.
+    Successor(SuccessorRefusal),
+    /// Retired, then stopped before the planted INT3 ran.
+    InterruptedAfterRetirement,
+}
+
+impl CountedRefusal {
+    /// The refusal's name.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Successor(refusal) => refusal.reason(),
+            Self::InterruptedAfterRetirement => STEP_INTERRUPTED_AFTER_RETIREMENT,
+        }
+    }
+
+    /// The one place a breakpoint-step refusal is counted, for the native owner
+    /// and both single-task gates alike.
+    pub(crate) fn count(self, metrics: &mut super::GateMetrics) {
+        let counter = match self {
+            Self::Successor(_) => &mut metrics.native_step_successor_refusals,
+            Self::InterruptedAfterRetirement => {
+                &mut metrics.native_step_interrupted_after_retirement
+            }
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+/// Whether a selected operation is stepped by breakpoint. These are the
+/// fall-through, register-only class; a syscall has its own native path.
+pub(crate) fn operation_steps_by_breakpoint(operation: crate::selected::Operation) -> bool {
+    use crate::selected::Operation;
+    match operation {
+        Operation::Cpuid
+        | Operation::Rdrand { .. }
+        | Operation::Rdseed { .. }
+        | Operation::Rdpid { .. }
+        | Operation::Rdtsc
+        | Operation::Rdtscp => true,
+        Operation::Syscall { .. } => false,
+    }
+}
+
+/// The successor precondition, the one shared check for the native owner and
+/// both gates: the mapping that holds `address` must be exactly private
+/// `r-xp`, as `verify_original` requires of the instruction. Each failure has
+/// its own name, and every one is counted (`CountedRefusal::count`).
+pub(crate) fn successor_mapping(
+    maps: &[MemoryMapping],
+    address: u64,
+) -> Result<(), CountedRefusal> {
+    let mapping = maps
+        .iter()
+        .find(|mapping| mapping.start <= address && address < mapping.end)
+        .ok_or(CountedRefusal::Successor(SuccessorRefusal::NotMapped))?;
+    match mapping.permissions.as_bytes() {
+        [_, _, _, b's'] => Err(CountedRefusal::Successor(SuccessorRefusal::Shared)),
+        [b'r', b'-', b'x', b'p'] => Ok(()),
+        [_, _, b'-', _] => Err(CountedRefusal::Successor(SuccessorRefusal::NotExecutable)),
+        _ => Err(CountedRefusal::Successor(SuccessorRefusal::NotRx)),
+    }
+}
+
+/// The aligned word holding `planted_at`, with that one byte set to INT3.
+/// Pages are 8-byte aligned, so the word never crosses a mapping's end.
+pub(crate) fn breakpoint_word(saved: [u8; 8], planted_at: u64) -> [u8; 8] {
+    let mut word = saved;
+    word[(planted_at & 7) as usize] = 0xcc;
+    word
+}
+
+/// One stop after the resume into a planted INT3, read before any rewind.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BreakpointStopFacts {
+    /// The stepped instruction's address.
+    pub(crate) pc: u64,
+    /// The planted INT3's address: the instruction's successor.
+    pub(crate) planted_at: u64,
+    /// `(si_signo, si_code)` of a signal-delivery stop; None for other stops.
+    pub(crate) signal: Option<(i32, i32)>,
+    /// The stopped RIP.
+    pub(crate) rip: u64,
+    /// The stopped `orig_rax`.
+    pub(crate) orig_rax: u64,
+    /// The complete stopped state equals the recorded pre-state.
+    pub(crate) pre_state_intact: bool,
+}
+
+/// What a caller does with one breakpoint-step stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BreakpointStep {
+    /// The planted INT3 ran right after the instruction: it retired.
+    Completed,
+    /// The task stopped at the instruction with its pre-state: it did not
+    /// run. The caller's existing signal-before-execution handling applies.
+    NotExecuted,
+    /// A stop at the successor: retired, then stopped before the INT3. The
+    /// caller refuses by `CountedRefusal::InterruptedAfterRetirement` and
+    /// counts it there.
+    InterruptedAfterRetirement,
+    /// Every other stop: a named refusal.
+    Refused(&'static str),
+}
+
+/// The acceptance of one breakpoint-step stop. Accepted only: SIGTRAP with
+/// `SI_KERNEL`, at the successor plus one, with `orig_rax` -1. That RIP test
+/// is the site's RIP-delta check on the trap address minus one, judged before
+/// any rewind. Every other stop is classified by its RIP: at the successor,
+/// retired then interrupted; at the successor plus one, an unexpected
+/// siginfo; at the instruction with its pre-state, not executed; anywhere
+/// else, the site's own RIP-delta failure, `rip_delta_failure`.
+pub(crate) fn classify_breakpoint_stop(
+    stop: &BreakpointStopFacts,
+    rip_delta_failure: &'static str,
+) -> BreakpointStep {
+    if stop.planted_at.checked_add(1) == Some(stop.rip) {
+        if stop.signal != Some((libc::SIGTRAP, libc::SI_KERNEL)) {
+            BreakpointStep::Refused("breakpoint stop with unexpected siginfo")
+        } else if stop.orig_rax != u64::MAX {
+            BreakpointStep::Refused("breakpoint stop: orig_rax not -1")
+        } else {
+            BreakpointStep::Completed
+        }
+    } else if stop.rip == stop.planted_at {
+        BreakpointStep::InterruptedAfterRetirement
+    } else if stop.rip == stop.pc && stop.pre_state_intact {
+        BreakpointStep::NotExecuted
+    } else {
+        BreakpointStep::Refused(rip_delta_failure)
+    }
 }
 
 pub(crate) fn remaining(deadline: Instant) -> Result<Duration, GateError> {
@@ -1070,5 +1264,7 @@ fn finish_pending_admission(
     })
 }
 
+#[cfg(test)]
+mod breakpoint_tests;
 #[cfg(test)]
 mod pending_tests;

@@ -10,7 +10,7 @@ use crate::selected::{
     FaultedInstruction, InstructionProvider, Operation, ProviderDecision, SelectedInput,
     SelectedResult, SemanticsError, SyscallAbi, SyscallAliases, SyscallResult, decode,
 };
-use crate::{ExecCheckpoint, NativeSyscallOutcome, ProcessEvent, RegisterSnapshot, SignalStop};
+use crate::{ExecCheckpoint, NativeSyscallOutcome, RegisterSnapshot, SignalStop};
 use liteinst_admission::scan::{Policy, SiteClass};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -480,17 +480,29 @@ impl<P: InstructionProvider> SelectedPageGate<P> {
                 }
             }
         } else {
-            match stop.single_step_until_event(remaining(deadline)?)? {
-                ProcessEvent::Signal(signal)
-                    if signal.signal == libc::SIGTRAP && signal.code == libc::TRAP_TRACE =>
-                {
-                    let mut stop = self.inner.process.hold()?;
-                    stop.acknowledge_owned_signal(&signal)?;
+            // A register-only class instruction runs to an INT3 at its
+            // successor, never by single-step (a single-step trap can be lost
+            // on AMD under Hyper-V). Acceptance is this site's continuation
+            // test below on the trap address minus one, before the rewind.
+            if !super::domain::operation_steps_by_breakpoint(operation) {
+                return Err(GateError::Refused(
+                    "native selected operation has no breakpoint step",
+                ));
+            }
+            match super::step_by_breakpoint(
+                &mut self.inner.process,
+                &mut self.inner.metrics,
+                (pc, input.instruction().next_pc()),
+                "native selected continuation or extended state changed",
+                deadline,
+            )? {
+                super::GateBreakpointStep::Completed => {
+                    let stop = self.inner.process.hold()?;
                     let after = stop.read_registers()?;
                     input.validate_native_completion(&after)?;
                     (after, stop.read_xstate()?)
                 }
-                ProcessEvent::Signal(signal) => {
+                super::GateBreakpointStep::NotExecuted(signal) => {
                     self.metrics.native_signals += 1;
                     return Ok(native_signal(
                         input,
@@ -499,7 +511,7 @@ impl<P: InstructionProvider> SelectedPageGate<P> {
                         self.inner.read_xstate()?,
                     ));
                 }
-                _ => {
+                super::GateBreakpointStep::Exited(_) | super::GateBreakpointStep::Other => {
                     return Err(GateError::Refused(
                         "selected CPU instruction did not complete",
                     ));
