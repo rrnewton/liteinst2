@@ -12,7 +12,7 @@ use crate::linux::remote::{MAX_XSTATE, NT_X86_XSTATE, STUB, SYNC_CORE};
 use std::mem::size_of;
 
 #[cfg(test)]
-mod f2_diag;
+pub(super) mod f2_diag;
 mod profile;
 mod runner;
 mod storage;

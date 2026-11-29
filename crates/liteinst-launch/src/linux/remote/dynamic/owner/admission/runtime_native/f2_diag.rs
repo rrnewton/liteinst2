@@ -1,7 +1,9 @@
 //! F2-diag, a do-not-merge diagnostic: both whole states at the two raw control
-//! compares in `runner.rs`, one new file per record. Test builds only, gated to
-//! two literal-fixture cases; it never prints and ignores every file error, so
-//! each predicate returns exactly what it returned before.
+//! compares in `runner.rs` and at the raw ENTRY xstate compare in
+//! `runtime_kernel_native/runner/validate.rs`, one new file per record. Test
+//! builds only, gated to three literal-fixture cases; it never prints and
+//! ignores every file error, so each check returns exactly what it returned
+//! before.
 use super::*;
 use liteinst::trampoline::{SavedExtendedStateLayout, XstateSemanticEq};
 use std::fmt::Write as _;
@@ -11,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The isolation role variable (runtime/isolation.rs:16), read process-wide.
 const ROLE: &str = "LITEINST_RUNTIME_ISOLATED_CASE_V1";
-/// The only two cases that write: both run `public::consumer` on the literal fixture.
-const GATED: [&str; 2] = [
+/// The only three cases that write. Two run `public::consumer`; the third
+/// crosses a page. All three trace only literal no-libc ELF fixtures.
+const GATED: [&str; 3] = [
     concat!(
         "linux::remote::dynamic::owner::admission::runtime::kernel::native_tests::",
         "runtime_kernel_public_getpid_selected_ordinary_exit_preserves_lineage"
@@ -21,44 +24,57 @@ const GATED: [&str; 2] = [
         "linux::remote::dynamic::owner::admission::runtime::kernel::native_tests::",
         "runtime_kernel_gettid_exit_group_retains_real_terminal"
     ),
+    concat!(
+        "linux::remote::dynamic::owner::admission::runtime::kernel::native_tests::",
+        "runtime_kernel_cross_page_syscall_preserves_exact_fetch"
+    ),
 ];
 /// The EFLAGS bits both predicates clear before comparing (runner.rs:501, :548).
 const ARITHMETIC: u64 = 1 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
 
-/// Process-wide state, set up once: the nonce, the selftest claim and `seq`.
+/// Process-wide state, set up once: the nonce, one selftest claim per site,
+/// and `seq`.
 struct Process {
     nonce: u64,
-    selftest: AtomicBool,
+    selftest: [AtomicBool; Site::COUNT],
     seq: AtomicU64,
 }
 static PROCESS: OnceLock<Process> = OnceLock::new();
 
-/// The two hooked predicates.
+/// The three hooked compares.
 #[derive(Clone, Copy)]
-pub(super) enum Site {
+pub(in super::super) enum Site {
     Unchanged,
     AfterStep,
+    KernelEntry,
 }
 impl Site {
+    const COUNT: usize = 3;
     fn name(self) -> &'static str {
         match self {
             Site::Unchanged => "control_unchanged",
             Site::AfterStep => "control_after_step",
+            Site::KernelEntry => "kernel_entry_xstate",
         }
     }
 }
 
-/// Entry hook: with `F2_DIAG_SELFTEST=1`, one `selftest=1` record per process.
-pub(super) fn selftest(site: Site, before: &TaskStateSnapshot, after: &TaskStateSnapshot) {
+/// Entry hook: with `F2_DIAG_SELFTEST=1`, one `selftest=1` record per process
+/// and site.
+pub(in super::super) fn selftest(
+    site: Site,
+    before: &TaskStateSnapshot,
+    after: &TaskStateSnapshot,
+) {
     if std::env::var("F2_DIAG_SELFTEST").as_deref() == Ok("1") {
         write_f2_record(site, true, before, after);
     }
 }
 
 /// Builds one whole record in memory, then writes it to its own new file with
-/// one `write_all`. Writes nothing outside the two gated cases or without
+/// one `write_all`. Writes nothing outside the three gated cases or without
 /// `F2_DIAG_DIR`. Every error is ignored; nothing is ever printed.
-pub(super) fn write_f2_record(
+pub(in super::super) fn write_f2_record(
     site: Site,
     selftest: bool,
     before: &TaskStateSnapshot,
@@ -73,11 +89,11 @@ pub(super) fn write_f2_record(
         let _ = std::fs::create_dir_all(&dir);
         Process {
             nonce: nonce(),
-            selftest: AtomicBool::new(false),
+            selftest: std::array::from_fn(|_| AtomicBool::new(false)),
             seq: AtomicU64::new(0),
         }
     });
-    if selftest && process.selftest.swap(true, Ordering::Relaxed) {
+    if selftest && process.selftest[site as usize].swap(true, Ordering::Relaxed) {
         return;
     }
     // Drawn before the record is built: a lost write leaves a gap in `seq`.
@@ -131,11 +147,13 @@ fn record(
     line(&mut text, id, format_args!("site={name}"));
     line(&mut text, id, format_args!("pid={tag}"));
     line(&mut text, id, format_args!("selftest={flag}"));
-    // Exactly the fields each predicate compares besides xstate, in its order.
+    // Exactly the fields each runner predicate compares besides xstate, in its
+    // order. For `KernelEntry` they are context only: that check compares the
+    // mask and every register against `entry_registers`, not these pairs.
     let (left, right) = (&before.registers, &after.registers);
     let orig_rax = match site {
         Site::Unchanged => Some(("orig_rax", left.orig_rax, right.orig_rax)),
-        Site::AfterStep => None,
+        Site::AfterStep | Site::KernelEntry => None,
     };
     let masked = |eflags: u64| eflags & !ARITHMETIC;
     let fields = [

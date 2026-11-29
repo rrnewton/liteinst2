@@ -1,5 +1,7 @@
 //! Pure exact comparisons, called only after the native owner retained reads.
 use super::*;
+#[cfg(test)]
+use crate::linux::remote::dynamic::owner::admission::runtime_native::f2_diag;
 
 #[cfg(test)]
 mod tests;
@@ -79,6 +81,8 @@ pub(super) fn entry_state(
     event: &DynamicEvent,
     actual: &TaskStateSnapshot,
 ) -> Result<(), LaunchError> {
+    #[cfg(test)]
+    f2_diag::selftest(f2_diag::Site::KernelEntry, before, actual);
     event_identity(identity, event)?;
     if event.kind
         != (DynamicEventKind::SyscallEntry {
@@ -100,6 +104,8 @@ pub(super) fn entry_state(
         ));
     }
     if actual.xstate != before.xstate {
+        #[cfg(test)]
+        f2_diag::write_f2_record(f2_diag::Site::KernelEntry, false, before, actual);
         return Err(LaunchError::Invalid(
             "runtime kernel original ENTRY xstate differs",
         ));
