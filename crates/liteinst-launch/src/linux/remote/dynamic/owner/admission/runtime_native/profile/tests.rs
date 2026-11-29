@@ -341,6 +341,37 @@ fn kernel_control_ordinary_trace_requires_max_and_preserves_other_controls() {
     }
 }
 #[test]
+fn kernel_control_after_step_xstate_uses_the_canonical_equality() {
+    let number = libc::SYS_getpid as u64;
+    let lineage = kernel_lineage(number);
+    let (a, b) = crate::xstate_fixture::copy7_images();
+    let mut before = control_state(number);
+    before.xstate = a;
+    let mut after = before.clone();
+    after.registers.orig_rax = u64::MAX;
+    after.xstate = b.clone();
+    // The real record: XSTATE_BV bit 0 differs, x87 at init in both.
+    runner::control_after_step(&lineage, &lineage.checkpoint, &before, &after).unwrap();
+    // A real x87 difference with its BV bit set in both images.
+    let mut live = before.clone();
+    live.xstate = b.clone();
+    let mut changed = after.clone();
+    changed.xstate = crate::xstate_fixture::with_fcw(&b, 0x027f);
+    invalid(
+        runner::control_after_step(&lineage, &lineage.checkpoint, &live, &changed),
+        "owned ordinary changed non-arithmetic control state",
+    );
+    // Raw-identical but not modelled: refused with the named reason.
+    let mut before_x = before.clone();
+    before_x.xstate = crate::xstate_fixture::with_xcomp(&b);
+    let mut after_x = after.clone();
+    after_x.xstate = before_x.xstate.clone();
+    invalid(
+        runner::control_after_step(&lineage, &lineage.checkpoint, &before_x, &after_x),
+        "nonzero XCOMP_BV",
+    );
+}
+#[test]
 fn kernel_control_selected_checks_both_actual_orig_values() {
     for number in [libc::SYS_getpid as u64, libc::SYS_gettid as u64] {
         let lineage = kernel_lineage(number);

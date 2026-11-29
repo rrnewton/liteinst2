@@ -162,3 +162,20 @@ fn runtime_kernel_state_profile_refuses_debug_flags_mode_and_partial_xstate() {
         "runtime kernel state profile differs",
     );
 }
+
+#[test]
+fn runtime_kernel_entry_xstate_uses_the_canonical_equality() {
+    let (a, b) = crate::xstate_fixture::copy7_images();
+    // The real record: XSTATE_BV bit 0 differs, x87 at init in both.
+    entry_xstate(&a, &b).unwrap();
+    entry_xstate(&b, &a).unwrap();
+    // A real x87 difference with its BV bit set in both images.
+    let changed = crate::xstate_fixture::with_fcw(&b, 0x027f);
+    invalid(
+        entry_xstate(&b, &changed),
+        "runtime kernel original ENTRY xstate differs",
+    );
+    // Raw-identical but not modelled: refused with the named reason.
+    let compacted = crate::xstate_fixture::with_xcomp(&b);
+    invalid(entry_xstate(&compacted, &compacted), "nonzero XCOMP_BV");
+}

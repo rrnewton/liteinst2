@@ -29,6 +29,9 @@ pub mod lifecycle;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod native_capability;
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod xstate_fixture;
+
 // Unit fixtures exclude writable executable FDs from concurrent fork inheritance.
 #[cfg(all(
     any(test, feature = "dev-exec-backing-cleanup"),

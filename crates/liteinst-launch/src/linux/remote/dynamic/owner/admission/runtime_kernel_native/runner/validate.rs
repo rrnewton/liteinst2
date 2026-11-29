@@ -73,6 +73,19 @@ fn event_identity(
     }
     Ok(())
 }
+/// The ENTRY compare's xstate verdict, by the canonical architectural
+/// equality: images may differ only in XSTATE_BV bits of components at
+/// their initial configuration. `Different` keeps this site's message;
+/// `NotComparable` refuses with its named reason.
+fn entry_xstate(before: &[u8], actual: &[u8]) -> Result<(), LaunchError> {
+    use liteinst::trampoline::{SavedExtendedStateLayout, XstateSemanticEq};
+    let differs = "runtime kernel original ENTRY xstate differs";
+    match SavedExtendedStateLayout::xstate_semantic_eq(actual, before) {
+        XstateSemanticEq::Equal => Ok(()),
+        XstateSemanticEq::Different => Err(LaunchError::Invalid(differs)),
+        XstateSemanticEq::NotComparable(reason) => Err(LaunchError::Invalid(reason)),
+    }
+}
 pub(super) fn entry_state(
     identity: &RuntimeKernelIdentity,
     before: &TaskStateSnapshot,
@@ -99,11 +112,7 @@ pub(super) fn entry_state(
             "runtime kernel original ENTRY registers differ",
         ));
     }
-    if actual.xstate != before.xstate {
-        return Err(LaunchError::Invalid(
-            "runtime kernel original ENTRY xstate differs",
-        ));
-    }
+    entry_xstate(&before.xstate, &actual.xstate)?;
     if actual.mask != before.mask {
         return Err(LaunchError::Invalid(
             "runtime kernel original ENTRY mask differs",

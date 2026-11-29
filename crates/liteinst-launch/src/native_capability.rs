@@ -115,8 +115,11 @@ pub(crate) fn isolation_kind(name: &str) -> CaseKind {
         || name.ends_with("::runtime_selected_cpu_and_ordinary_keep_exact_control_lineage")
     {
         // Both selected cases assert complete-state equality whose first
-        // compared field is the full xstate byte string
-        // (control_unchanged, runtime_native/runner.rs).
+        // compared field is the xstate image (control_unchanged,
+        // runtime_native/runner.rs). That compare uses the canonical
+        // architectural equality, which still compares every byte except
+        // that XSTATE_BV bits may differ for components at their initial
+        // configuration, so this classification is unchanged.
         CaseKind::SelectedNative
     } else {
         CaseKind::OrdinaryRuntime

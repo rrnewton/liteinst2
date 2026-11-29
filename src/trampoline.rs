@@ -203,14 +203,17 @@ impl SavedExtendedStateComponent {
     }
 }
 
-/// Outcome of an architectural (restoration-semantics) xstate comparison.
+/// Outcome of an architectural xstate comparison.
 ///
 /// `NotComparable` carries the named reason the input format could not
 /// be fully modelled; callers must feed it into their existing
 /// fail-closed refusal path, never treat it as equality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XstateSemanticEq {
-    /// XRSTOR from either image yields identical architectural state.
+    /// The images are byte-identical except XSTATE_BV bits of components
+    /// at their initial configuration, so the standard XRSTOR, the
+    /// compacted XRSTOR and XRSTORS each restore identical state from
+    /// either image.
     Equal,
     /// The architectural states provably differ.
     Different,
@@ -233,12 +236,19 @@ fn xstate_claimed(bytes: &[u8]) -> u64 {
 /// extended components; `supported` is the CPUID user-component mask.
 /// Format validation of BOTH inputs precedes any equality conclusion:
 /// malformed inputs are `NotComparable` even when byte-identical.
+///
+/// `Equal` iff (1) the format is modelled and the lengths are equal,
+/// (2) every byte except XSTATE_BV (512..520) is equal, and (3) every
+/// XSTATE_BV bit that differs names a component at its initial
+/// configuration (Intel SDM Vol. 1, section 13.6), with MXCSR at 1F80H
+/// when bit 1 differs.
 fn semantic_eq_with(
     a: &[u8],
     b: &[u8],
     supported: u64,
     descriptors: &[(u32, usize, usize)],
 ) -> XstateSemanticEq {
+    // The ONE length check: clause 2 below relies on it.
     if a.len() != b.len() {
         return XstateSemanticEq::Different;
     }
@@ -278,7 +288,7 @@ fn semantic_eq_with(
     }
     // Reviewed allowlist (see xstate_semantic_eq): bits outside it,
     // missing descriptors, and BV-set absent extents all fail closed
-    // BEFORE the byte-identical shortcut below.
+    // BEFORE any equality conclusion below.
     const ALLOWLIST: u64 = (1 << 2)
         | (1 << 3)
         | (1 << 4)
@@ -306,76 +316,75 @@ fn semantic_eq_with(
             return XstateSemanticEq::NotComparable("BV-set component extent absent");
         }
     }
-    if a == b {
-        return XstateSemanticEq::Equal;
+    // Clause 2: every byte except XSTATE_BV is exact, whatever the BV
+    // bits say: the legacy area (MXCSR, MXCSR_MASK and 416..512
+    // included), the header remainder, every component's area, and
+    // every gap and tail. The length guard at the top is the ONE length
+    // check; this loop runs over 0..a.len() and adds no second one.
+    if !bytes_equal_except_bv(a, b) {
+        return XstateSemanticEq::Different;
     }
-    if !legacy_semantic_eq(a, b, bv_a, bv_b) {
+    // Clause 3: a BV bit may differ only for a component at its initial
+    // configuration (Intel SDM Vol. 1, section 13.6). Clause 2 made the
+    // component's bytes equal in both images, so one check covers both.
+    let differing = bv_a ^ bv_b;
+    if differing & 1 != 0 && !x87_init(a) {
+        return XstateSemanticEq::Different;
+    }
+    // XINUSE[1] does not pertain to MXCSR, but the compacted XRSTOR and
+    // XRSTORS initialize MXCSR to 1F80H when XSTATE_BV[1] = 0 (sections
+    // 13.8.2 and 13.12), so an SSE-bit difference also requires MXCSR
+    // 1F80H for the two images to restore identically under every form.
+    if differing & 2 != 0 && !(sse_init(a) && mxcsr(a) == MXCSR_INIT) {
         return XstateSemanticEq::Different;
     }
     for &(index, offset, end) in descriptors {
-        let bit = 1_u64 << index;
-        if claimed & bit == 0 {
-            continue;
-        }
-        let in_a = bv_a & bit != 0;
-        let in_b = bv_b & bit != 0;
-        if in_a && in_b {
-            if a[offset..end] != b[offset..end] {
-                return XstateSemanticEq::Different;
-            }
-        } else {
-            let present = if in_a {
-                &a[offset..end]
-            } else {
-                &b[offset..end]
-            };
-            if present.iter().any(|byte| *byte != 0) {
-                return XstateSemanticEq::Different;
-            }
+        if differing & (1_u64 << index) != 0 && a[offset..end].iter().any(|byte| *byte != 0) {
+            return XstateSemanticEq::Different;
         }
     }
     XstateSemanticEq::Equal
 }
 
-/// Legacy-area (x87/SSE) semantic equality for XSAVE images.
-///
-/// FTW is the 8-bit abridged tag at byte 4 (0 = all empty); the 16-bit
-/// FSAVE 0xffff form is not an XSAVE init encoding and is treated as
-/// occupied state here. MXCSR/MXCSR_MASK at [24..32] compare raw.
-/// Any other legacy difference (FSW/FOP/FIP/FDP, payloads, padding
-/// [416..512]) is a real difference.
-fn legacy_semantic_eq(a: &[u8], b: &[u8], bv_a: u64, bv_b: u64) -> bool {
-    fn x87_init(bytes: &[u8]) -> bool {
-        bytes[0..2] == [0x7f, 0x03]
-            && bytes[2..6] == [0, 0, 0, 0]
-            && bytes[6..24].iter().all(|byte| *byte == 0)
-            && bytes[32..160].iter().all(|byte| *byte == 0)
+/// Header bytes 512..520 hold XSTATE_BV, the only bytes clause 2 skips.
+const XSTATE_BV_BYTES: core::ops::Range<usize> = 512..520;
+
+/// Clause 2 of `semantic_eq_with`: every byte except XSTATE_BV is equal.
+/// It indexes over 0..a.len(), relying on the caller's length check.
+fn bytes_equal_except_bv(a: &[u8], b: &[u8]) -> bool {
+    for index in 0..a.len() {
+        if !XSTATE_BV_BYTES.contains(&index) && a[index] != b[index] {
+            return false;
+        }
     }
-    fn sse_init(bytes: &[u8]) -> bool {
-        bytes[160..416].iter().all(|byte| *byte == 0)
-    }
-    if a[24..32] != b[24..32] || a[416..512] != b[416..512] {
-        return false;
-    }
-    let x87_equal = if bv_a & 1 != 0 && bv_b & 1 != 0 {
-        a[0..24] == b[0..24] && a[32..160] == b[32..160]
-    } else if bv_a & 1 != 0 {
-        x87_init(a)
-    } else if bv_b & 1 != 0 {
-        x87_init(b)
-    } else {
-        true
-    };
-    let sse_equal = if bv_a & 2 != 0 && bv_b & 2 != 0 {
-        a[160..416] == b[160..416]
-    } else if bv_a & 2 != 0 {
-        sse_init(a)
-    } else if bv_b & 2 != 0 {
-        sse_init(b)
-    } else {
-        true
-    };
-    x87_equal && sse_equal
+    true
+}
+
+/// MXCSR's initial (RESET) value.
+const MXCSR_INIT: u32 = 0x1F80;
+
+/// MXCSR, legacy-area bytes 24..28.
+fn mxcsr(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes[24..28].try_into().unwrap())
+}
+
+/// x87 state at its initial configuration (SDM Vol. 1, section 13.6):
+/// FCW 037FH; FSW, FTW, FIP and FDP zero; ST0-ST7 zero. FTW is the
+/// abridged tag at byte 4, where 0 means every register is empty, the
+/// XSAVE encoding of FTW FFFFH. FOP (bytes 6..8) and the reserved byte 5
+/// must also be zero: stricter than section 13.6, so it can only refuse
+/// more.
+fn x87_init(bytes: &[u8]) -> bool {
+    bytes[0..2] == [0x7f, 0x03]
+        && bytes[2..6] == [0, 0, 0, 0]
+        && bytes[6..24].iter().all(|byte| *byte == 0)
+        && bytes[32..160].iter().all(|byte| *byte == 0)
+}
+
+/// SSE state at its initial configuration (section 13.6): XMM0-XMM15
+/// zero. MXCSR is not part of it; clause 3 adds MXCSR 1F80H separately.
+fn sse_init(bytes: &[u8]) -> bool {
+    bytes[160..416].iter().all(|byte| *byte == 0)
 }
 
 /// Per-trampoline extended-state save layout and authenticated component map.
@@ -665,16 +674,20 @@ impl SavedExtendedStateLayout {
         Self::xcr0_within_preserved_mask_value(unsafe { _xgetbv(0) })
     }
 
-    /// Architectural (restoration) equality of two XSAVE images.
+    /// Architectural equality of two XSAVE images.
     ///
-    /// `XSTATE_BV` selects load-vs-initialize per component, so two
-    /// captures of the *same* architectural state can differ as byte
-    /// strings exactly where a component is in its architectural init
-    /// state. This predicate answers "would XRSTOR from either image
-    /// yield identical architectural state" — it does **not** attest
-    /// raw snapshot identity, capture pairing, or journal integrity,
-    /// and must not be used where stored bytes are themselves the
-    /// record.
+    /// The processor may write `XSTATE_BV[i]` as 0 or 1 while component
+    /// i is at its initial configuration (Intel SDM Vol. 1, sections
+    /// 13.6 and 13.7), so two captures of the *same* architectural state
+    /// can differ in that header field. This predicate is `Equal` only
+    /// when every byte except `XSTATE_BV` is equal, and every
+    /// `XSTATE_BV` bit that differs names a component at its section
+    /// 13.6 initial configuration, with MXCSR at 1F80H when the SSE bit
+    /// differs (the compacted XRSTOR and XRSTORS initialize MXCSR to
+    /// 1F80H when `XSTATE_BV[1]` = 0, sections 13.8.2 and 13.12). Bytes
+    /// XRSTOR never loads are compared too. It does **not** attest raw
+    /// snapshot identity, capture pairing, or journal integrity, and
+    /// must not be used where stored bytes are themselves the record.
     ///
     /// Fail-safe axiom: `Equal` results only from byte-identical
     /// inputs or a complete per-component proof. Any format this
@@ -11286,3 +11299,6 @@ mod observing_control_tests {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod stack_profile_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod xstate_semantic_eq_tests;

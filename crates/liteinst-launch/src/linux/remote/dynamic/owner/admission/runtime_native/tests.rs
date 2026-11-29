@@ -284,16 +284,11 @@ fn owned_native_whole_control_comparison_retains_xstate_mask_and_flags() {
     for index in [0, 831] {
         let mut changed = after.clone();
         changed.xstate[index] ^= 1;
-        // Both bytes are live state only with their BV bit set in both
-        // images (a stale byte under a clear BV bit is architecturally
-        // init state by definition): bit 0 (x87) for the FCW byte,
-        // bit 2 (AVX, payload at 576..832) for byte 831.
-        let bv_bit: u8 = if index == 0 { 0b001 } else { 0b100 };
-        changed.xstate[512] |= bv_bit;
-        let mut before_live = before.clone();
-        before_live.xstate[512] |= bv_bit;
+        // XSTATE_BV is clear in both images. The canonical equality still
+        // compares every byte except XSTATE_BV, so the FCW byte (x87) and
+        // byte 831 (inside the AVX area, 576..832) are refused as changed.
         invalid(
-            runner::control_unchanged(&before_live, &changed),
+            runner::control_unchanged(&before, &changed),
             "owned ordinary changed non-arithmetic control state",
         );
     }
@@ -322,6 +317,31 @@ fn owned_native_whole_control_comparison_retains_xstate_mask_and_flags() {
             "owned ordinary changed non-arithmetic control state",
         );
     }
+}
+#[test]
+fn owned_native_control_xstate_uses_the_canonical_equality() {
+    let (a, b) = crate::xstate_fixture::copy7_images();
+    let mut before = state(0x401000);
+    before.xstate = a;
+    let mut after = before.clone();
+    after.xstate = b.clone();
+    // The real record: XSTATE_BV bit 0 differs, x87 at init in both.
+    runner::control_unchanged(&before, &after).unwrap();
+    runner::control_unchanged(&after, &before).unwrap();
+    // A real x87 difference with its BV bit set in both images.
+    let mut changed = after.clone();
+    changed.xstate = crate::xstate_fixture::with_fcw(&b, 0x027f);
+    invalid(
+        runner::control_unchanged(&after, &changed),
+        "owned ordinary changed non-arithmetic control state",
+    );
+    // Raw-identical but not modelled: refused with the named reason.
+    let mut compacted = after.clone();
+    compacted.xstate = crate::xstate_fixture::with_xcomp(&b);
+    invalid(
+        runner::control_unchanged(&compacted, &compacted),
+        "nonzero XCOMP_BV",
+    );
 }
 #[test]
 fn owned_native_checkpoint_requires_real_sequence_and_same_identity() {
