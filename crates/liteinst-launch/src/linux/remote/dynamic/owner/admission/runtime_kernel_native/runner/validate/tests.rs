@@ -193,7 +193,12 @@ const ENTRY_PC: u64 = 0x401000;
 const ENTRY_SESSION: u64 = 191;
 const ENTRY_TID: i32 = 101;
 
-type EntrySite = (RuntimeKernelIdentity, TaskStateSnapshot, DynamicEvent, TaskStateSnapshot);
+type EntrySite = (
+    RuntimeKernelIdentity,
+    TaskStateSnapshot,
+    DynamicEvent,
+    TaskStateSnapshot,
+);
 
 /// The ENTRY site end to end: a synthetic getpid identity over a real
 /// census origin (the census tests' constructor), its syscall-ENTRY event,
