@@ -150,9 +150,26 @@ fn semantic_eq_sse_bit_difference_requires_mxcsr_init() {
     set_bv(&mut clear, 0b100);
     assert_eq!(eq7(&set, &clear), Equal);
     // A legal MXCSR other than 1F80H: the compacted XRSTOR and XRSTORS
-    // would restore 1F80H from the bit-1-clear image.
+    // would restore 1F80H from the bit-1-clear image in compacted form.
     set[24..28].copy_from_slice(&0x1f00_u32.to_le_bytes());
     clear[24..28].copy_from_slice(&0x1f00_u32.to_le_bytes());
+    assert_eq!(eq7(&set, &clear), Different);
+    assert_eq!(eq7(&clear, &set), Different);
+}
+
+#[test]
+fn semantic_eq_sse_bit_difference_requires_xmm_init() {
+    // Bit 1 differs and MXCSR is 1F80H, as in the Equal case above, but
+    // XMM0 holds the SAME nonzero byte in both images. Clause 2 passes,
+    // so only the XMM half of the SSE init check can refuse: XRSTOR from
+    // the bit-1-clear image would zero XMM0-15.
+    let mut set = copy7_image("a");
+    set_bv(&mut set, 0b110);
+    set[160] = 0x01;
+    let mut clear = set.clone();
+    set_bv(&mut clear, 0b100);
+    assert_eq!(set[24..28], 0x1f80_u32.to_le_bytes());
+    assert_eq!(differing_offsets(&set, &clear), [512]);
     assert_eq!(eq7(&set, &clear), Different);
     assert_eq!(eq7(&clear, &set), Different);
 }

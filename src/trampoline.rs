@@ -211,9 +211,9 @@ impl SavedExtendedStateComponent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XstateSemanticEq {
     /// The images are byte-identical except XSTATE_BV bits of components
-    /// at their initial configuration, so the standard XRSTOR, the
-    /// compacted XRSTOR and XRSTORS each restore identical state from
-    /// either image.
+    /// at their initial configuration, so the standard XRSTOR restores
+    /// identical state from either image, as do the compacted XRSTOR and
+    /// XRSTORS once that state is expressed in compacted form.
     Equal,
     /// The architectural states provably differ.
     Different,
@@ -334,7 +334,7 @@ fn semantic_eq_with(
     // XINUSE[1] does not pertain to MXCSR, but the compacted XRSTOR and
     // XRSTORS initialize MXCSR to 1F80H when XSTATE_BV[1] = 0 (sections
     // 13.8.2 and 13.12), so an SSE-bit difference also requires MXCSR
-    // 1F80H for the two images to restore identically under every form.
+    // 1F80H for the two images to agree once expressed in compacted form.
     if differing & 2 != 0 && !(sse_init(a) && mxcsr(a) == MXCSR_INIT) {
         return XstateSemanticEq::Different;
     }

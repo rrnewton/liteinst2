@@ -98,12 +98,13 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   configuration (Intel SDM Vol. 1, section 13.6), and an SSE-bit difference
   also needs MXCSR at 1F80H, because the compacted XRSTOR and XRSTORS
   initialize MXCSR to 1F80H when that bit is clear (sections 13.8.2 and
-  13.12). `Equal` now means that the standard XRSTOR, the compacted XRSTOR
-  and XRSTORS each restore the same state from either image; before, it held
-  for the standard form only. Every existing caller compares kernel `ptrace`
-  images, which fill those areas with initial values, so the only pair they
-  can newly refuse is an SSE-bit difference with a non-default MXCSR, which a
-  fresh XSAVEC or XSAVES save never produces (sections 13.10 and 13.11).
+  13.12). `Equal` now means that the standard XRSTOR restores the same state
+  from either image, as do the compacted XRSTOR and XRSTORS once that state
+  is expressed in compacted form; before, it held for the standard form only.
+  Every existing caller compares kernel `ptrace` images, which fill those
+  areas with initial values, so the only pair they can newly refuse is an
+  SSE-bit difference with a non-default MXCSR, which a fresh XSAVEC or XSAVES
+  save never produces (sections 13.10 and 13.11).
   ([pull request 130](https://github.com/rrnewton/liteinst2/pull/130))
 - `liteinst-launch`: the runtime runner's control checks (`control_unchanged`,
   `control_after_step`) and the runtime kernel runner's syscall ENTRY check
@@ -114,7 +115,11 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   at its initial values in both. The ENTRY check has no captured failing pair
   of its own; it uses the same equality. A raw-identical image the equality
   cannot model (for example, a nonzero `XCOMP_BV`) is now refused at these
-  checks with its named reason. Registers and signal masks stay raw.
+  checks with its named reason. Registers and signal masks stay raw. The
+  later checks on the same path are unchanged: the runtime kernel runner's
+  whole-state compare after ENTRY, its EXIT check and the runtime kernel
+  census checks still compare extended state raw, so an `XSTATE_BV` flip that
+  persists from the first capture to EXIT is still refused, at the EXIT check.
   ([pull request 130](https://github.com/rrnewton/liteinst2/pull/130))
 - The published crates set `package.metadata.docs.rs` to build documentation
   for `x86_64-unknown-linux-gnu`; the root crate also enables the
