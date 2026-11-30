@@ -104,6 +104,7 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   images, which fill those areas with initial values, so the only pair they
   can newly refuse is an SSE-bit difference with a non-default MXCSR, which a
   fresh XSAVEC or XSAVES save never produces (sections 13.10 and 13.11).
+  ([pull request 130](https://github.com/rrnewton/liteinst2/pull/130))
 - `liteinst-launch`: the runtime runner's control checks (`control_unchanged`,
   `control_after_step`) and the runtime kernel runner's syscall ENTRY check
   now compare extended state with `xstate_semantic_eq` instead of raw bytes,
@@ -114,6 +115,7 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   of its own; it uses the same equality. A raw-identical image the equality
   cannot model (for example, a nonzero `XCOMP_BV`) is now refused at these
   checks with its named reason. Registers and signal masks stay raw.
+  ([pull request 130](https://github.com/rrnewton/liteinst2/pull/130))
 - The published crates set `package.metadata.docs.rs` to build documentation
   for `x86_64-unknown-linux-gnu`; the root crate also enables the
   `offline-router` feature for docs.rs. (commit `3e986291`)
