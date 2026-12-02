@@ -492,6 +492,19 @@ pub(super) fn validate_trace(
         dr6: debug.values[4],
     })
 }
+/// The control checks' xstate verdict, by the canonical architectural
+/// equality: images may differ only in XSTATE_BV bits of components at
+/// their initial configuration. `Different` keeps the checks' message;
+/// `NotComparable` refuses with its named reason.
+fn control_xstate(before: &[u8], after: &[u8]) -> Result<(), LaunchError> {
+    use liteinst::trampoline::{SavedExtendedStateLayout, XstateSemanticEq};
+    let differs = "owned ordinary changed non-arithmetic control state";
+    match SavedExtendedStateLayout::xstate_semantic_eq(after, before) {
+        XstateSemanticEq::Equal => Ok(()),
+        XstateSemanticEq::Different => Err(LaunchError::Invalid(differs)),
+        XstateSemanticEq::NotComparable(reason) => Err(LaunchError::Invalid(reason)),
+    }
+}
 pub(super) fn control_unchanged(
     before: &TaskStateSnapshot,
     after: &TaskStateSnapshot,
@@ -499,8 +512,7 @@ pub(super) fn control_unchanged(
     let left = before.registers;
     let right = after.registers;
     let arithmetic = 1 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
-    if before.xstate != after.xstate
-        || before.mask != after.mask
+    if before.mask != after.mask
         || (
             left.cs,
             left.ss,
@@ -528,7 +540,7 @@ pub(super) fn control_unchanged(
             "owned ordinary changed non-arithmetic control state",
         ));
     }
-    Ok(())
+    control_xstate(&before.xstate, &after.xstate)
 }
 /// Exact kernel-return-to-#DB transition; no normalized copy is compared.
 /// MAX-to-MAX keeps the unchanged original full control predicate.
@@ -546,8 +558,7 @@ pub(super) fn control_after_step(
     let left = before.registers;
     let right = after.registers;
     let arithmetic = 1 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
-    if before.xstate != after.xstate
-        || before.mask != after.mask
+    if before.mask != after.mask
         || (
             left.cs,
             left.ss,
@@ -573,7 +584,7 @@ pub(super) fn control_after_step(
             "owned ordinary changed non-arithmetic control state",
         ));
     }
-    Ok(())
+    control_xstate(&before.xstate, &after.xstate)
 }
 pub(super) fn execute(
     owner: &mut Owner,

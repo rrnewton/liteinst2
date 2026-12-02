@@ -67,7 +67,8 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
     vocabulary. This crate does not yet install a seccomp runtime.
     (commit `7f3f7945`)
 - `liteinst`: `SavedExtendedStateLayout::xstate_semantic_eq`, which compares two
-  saved XSAVE images by restoration semantics. Inputs it cannot compare
+  saved XSAVE images architecturally (its rule is in the Changed entry below,
+  which tightens it). Inputs it cannot compare
   exactly (compacted, supervisor-state, unknown or malformed) return
   `NotComparable`. (commit `a99088d7`)
 - `liteinst-x86`: an opt-in `instr-info` feature with descriptive register,
@@ -85,9 +86,41 @@ up to commit `1ccd28fc`. None of these are on crates.io yet.
   across a fork, including the newly forked child; when it checks trusted
   restore, setup and interruption snapshots; and around natively executed
   selected instructions and at a selected syscall's entry. Registers, signal
-  masks and all other extended-state comparisons, including the runtime
-  runner's control checks, stay raw. A `NotComparable` result is refused with
-  its named reason. (commits `a99088d7`, `f1976928`, `c5c395c3`, `b34c217c`)
+  masks and the other extended-state comparisons stay raw, except the runtime
+  runner's control checks and the runtime kernel runner's ENTRY check, which
+  the `liteinst-launch` entry below converts. A `NotComparable` result is
+  refused with its named reason. (commits `a99088d7`, `f1976928`, `c5c395c3`,
+  `b34c217c`)
+- `liteinst`: `xstate_semantic_eq` is stricter. Every byte except `XSTATE_BV`
+  must be equal, including bytes XRSTOR never loads: a component's area when
+  its bit is clear in both images, the gaps between components, and the tail.
+  An `XSTATE_BV` bit may differ only for a component at its initial
+  configuration (Intel SDM Vol. 1, section 13.6), and an SSE-bit difference
+  also needs MXCSR at 1F80H, because the compacted XRSTOR and XRSTORS
+  initialize MXCSR to 1F80H when that bit is clear (sections 13.8.2 and
+  13.12). `Equal` now means that the standard XRSTOR restores the same state
+  from either image, as do the compacted XRSTOR and XRSTORS once that state
+  is expressed in compacted form; before, it held for the standard form only.
+  Every existing caller compares kernel `ptrace` images, which fill those
+  areas with initial values, so the only pair they can newly refuse is an
+  SSE-bit difference with a non-default MXCSR, which a fresh XSAVEC or XSAVES
+  save never produces (sections 13.10 and 13.11).
+  ([pull request 130](https://github.com/rrnewton/liteinst2/pull/130))
+- `liteinst-launch`: the runtime runner's control checks (`control_unchanged`,
+  `control_after_step`) and the runtime kernel runner's syscall ENTRY check
+  now compare extended state with `xstate_semantic_eq` instead of raw bytes,
+  so they accept images that differ only in `XSTATE_BV` bits of components at
+  their initial configuration. On Azure (Hyper-V) runners the control checks
+  refused a pair whose two images differed only in `XSTATE_BV` bit 0, with x87
+  at its initial values in both. The ENTRY check has no captured failing pair
+  of its own; it uses the same equality. A raw-identical image the equality
+  cannot model (for example, a nonzero `XCOMP_BV`) is now refused at these
+  checks with its named reason. Registers and signal masks stay raw. The
+  later checks on the same path are unchanged: the runtime kernel runner's
+  whole-state compare after ENTRY, its EXIT check and the runtime kernel
+  census checks still compare extended state raw, so an `XSTATE_BV` flip that
+  persists from the first capture to EXIT is still refused, at the EXIT check.
+  ([pull request 130](https://github.com/rrnewton/liteinst2/pull/130))
 - The published crates set `package.metadata.docs.rs` to build documentation
   for `x86_64-unknown-linux-gnu`; the root crate also enables the
   `offline-router` feature for docs.rs. (commit `3e986291`)
