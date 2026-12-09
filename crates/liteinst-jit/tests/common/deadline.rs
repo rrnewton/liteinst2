@@ -57,8 +57,8 @@ use liteinst_jit::remote::{RemoteChildInfo, RemoteExecutable};
 
 // The attach-mode driver's host (`attach_host`).
 use liteinst_jit::ArenaPlacement;
-use liteinst_jit::attach::{PatchSite, inject_syscall, syscall_errno};
-use liteinst_jit::exec::CODE_CAP;
+use liteinst_jit::attach::{PatchSite, attach_refusal};
+use liteinst_jit::inject::{ArenaMapping, PlaceError, PlaceStep, place_arena};
 use liteinst_jit::remote::ARENA_LEN;
 use liteinst_jit::tracee::AttachTracee;
 
@@ -420,8 +420,8 @@ fn pidfd_kill_reap(fd: &OwnedFd) {
 /// 2. read its 40-byte `ChildInfo`, then wait for its initial SIGTRAP
 ///    stop, and build the tracee (which sets the options);
 /// 3. save the patch site;
-/// 4. place the arena by `inject_syscall`: one `mmap`, then one
-///    `mprotect` of the code part to RX ([`place_attach_arena`]).
+/// 4. place the arena by the crate's `place_arena`: one `mmap`, then
+///    one `mprotect` of the code part to RX ([`place_attach_arena`]).
 ///
 /// Any failure kills and reaps the host and returns the refusal.
 pub fn attach_host(bin: &str, name: &str) -> Result<(AttachHost, Deadline), Refuse> {
@@ -516,11 +516,14 @@ pub fn attach_host(bin: &str, name: &str) -> Result<(AttachHost, Deadline), Refu
 /// k = 1..=8, then `B + k * 64 MiB` for k = 1..=8, so every candidate
 /// is at most 512 MiB from the fixture and the whole arena is in
 /// rel32 reach of it. A candidate that overlaps one of Reverie's four
-/// fixed pages is skipped. Each try is `mmap(c, ARENA_LEN, RW,
-/// PRIVATE | ANONYMOUS | MAP_FIXED_NOREPLACE)` (never `MAP_FIXED`):
-/// -EEXIST moves on; any other error, or a result that is not exactly
-/// `c`, refuses by name. Then ONE `mprotect(c, CODE_CAP, RX)`; the
-/// data part stays RW. No free candidate refuses by name.
+/// fixed pages is skipped. Each try is the crate's `place_arena(c)`:
+/// `mmap(c, ARENA_LEN, RW, PRIVATE | ANONYMOUS | MAP_FIXED_NOREPLACE)`
+/// (never `MAP_FIXED`), then ONE `mprotect(c, CODE_CAP, RX)`; the data
+/// part stays RW. A candidate already mapped (EEXIST, so nothing was
+/// mapped and the site is restored) moves on; any other refusal
+/// returns as the attach path states it (`attach_refusal`): a failure
+/// kills and reaps the host, so a mapping it left dies with it. No
+/// free candidate refuses by name.
 fn place_attach_arena(
     tracee: &AttachTracee,
     site: &PatchSite,
@@ -536,55 +539,25 @@ fn place_attach_arena(
         if REVERIE_PAGES.iter().any(|&p| p < c + len && c < p + 4096) {
             continue;
         }
-        let rax = inject_syscall(
-            tracee,
-            site,
-            libc::SYS_mmap as u64,
-            [
-                c,
-                len,
-                (libc::PROT_READ | libc::PROT_WRITE) as u64,
-                (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE) as u64,
-                u64::MAX,
-                0,
-            ],
-        )?;
-        match syscall_errno(rax) {
-            Some(e) if e == libc::EEXIST => continue,
-            Some(e) => {
-                return Err(Refuse::MappingPolicy {
-                    operation: "attach arena: mmap",
-                    errno: e,
-                });
+        match place_arena(tracee, site, c) {
+            Ok(arena) => return Ok(arena),
+            Err(PlaceError {
+                step: PlaceStep::Mmap,
+                mapping: ArenaMapping::Absent,
+                error,
+            }) if error.restored
+                && matches!(
+                    error.refusal,
+                    Refuse::MappingPolicy {
+                        errno: libc::EEXIST,
+                        ..
+                    }
+                ) =>
+            {
+                continue;
             }
-            None if rax != c => {
-                return Err(Refuse::MappingPolicy {
-                    operation: "attach arena: mmap did not honour the hint",
-                    errno: 0,
-                });
-            }
-            None => {}
+            Err(e) => return Err(attach_refusal(e.error)),
         }
-        let rax = inject_syscall(
-            tracee,
-            site,
-            libc::SYS_mprotect as u64,
-            [
-                c,
-                CODE_CAP as u64,
-                (libc::PROT_READ | libc::PROT_EXEC) as u64,
-                0,
-                0,
-                0,
-            ],
-        )?;
-        if rax != 0 {
-            return Err(Refuse::MappingPolicy {
-                operation: "attach arena: mprotect code RX",
-                errno: syscall_errno(rax).unwrap_or(0),
-            });
-        }
-        return ArenaPlacement::new(c, CODE_CAP, c + CODE_CAP as u64, ARENA_LEN - CODE_CAP);
     }
     Err(Refuse::MappingPolicy {
         operation: "attach arena: no free hint in rel32 reach",

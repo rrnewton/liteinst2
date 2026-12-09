@@ -1,5 +1,6 @@
 //! The owned child (internal and unstable): the crate's only kill and
-//! reap of a traced child outside the test seams.
+//! reap of a traced child outside the test seams and the O1 oracle
+//! (o1.rs).
 //!
 //! `OwnedChild` holds a child process this crate spawned and
 //! traces. How it ends is one decision, `cleanup`, over the custody
@@ -191,8 +192,10 @@ fn reap(pid: i32) -> i32 {
 }
 
 impl Drop for OwnedChild {
-    /// Outside a custody's decision (spawn failure paths), the default:
-    /// kill and reap.
+    /// Kill and reap: reached from `finish`'s `KillReap` arm, which drops
+    /// the child. It is also the default for an `OwnedChild` dropped
+    /// directly, though none is today: `spawn` moves each new child
+    /// straight into its custody.
     fn drop(&mut self) {
         self.kill_reap();
     }

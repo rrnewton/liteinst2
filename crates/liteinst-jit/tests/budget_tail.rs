@@ -36,6 +36,7 @@ use liteinst_jit::exec::{BudgetEnd, BudgetStop, Executable, ProcessMemory, RunEr
 use liteinst_jit::fixtures;
 use liteinst_jit::harness::{MappedGuest, REDZONE_MARKER, RETURN_SENTINEL};
 use liteinst_jit::o1::{O1Stop, OracleOutcome};
+use liteinst_jit::procfs::HostProc;
 use liteinst_jit::types::{CountProfile, Generation, RegionFacts};
 
 #[path = "common/deadline.rs"]
@@ -2016,6 +2017,24 @@ fn sigxcpu_core_probe() {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// The attach host's arena on a real traced child: the harness places
+/// it through the crate's `place_arena` (`common/deadline.rs`), and
+/// `ArenaPlacement::verify` passes it in the child's own `maps`. No
+/// PMU is needed, so this runs by default; dropping the host kills and
+/// reaps it.
+#[test]
+fn attach_arena_is_placed_and_verified_on_a_real_host() {
+    let _bound = deadline::TestBound::arm();
+    let (host, _deadline) = deadline::attach_host(O1_CHILD, "cpuid_leaf").unwrap_or_else(|e| {
+        panic!("ASSERT[#5r:placed] the attach host must place its arena: {e:?}")
+    });
+    assert_eq!(
+        host.arena.verify(&HostProc, host.pid),
+        Ok(()),
+        "ASSERT[#5r:verified] the placed arena must verify in the host's maps"
+    );
 }
 
 /// Spawn census: every child this binary starts carries a run
