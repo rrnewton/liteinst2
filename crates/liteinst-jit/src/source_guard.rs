@@ -58,13 +58,23 @@
 //!
 //! What it proves, and what it does not. The scan reads
 //! rustfmt-formatted source as text; it is not a parser. Each token is
-//! counted in the text as written and in Rust's lexical context with
-//! comments removed, raw-identifier prefixes dropped, each line's
-//! indentation dropped and each path joined across the whitespace and
-//! comments around its `::`, outside strings and character literals
-//! (`normalize`), the larger count winning. So, in source rustc lexes,
-//! none of these spellings splits or hides one, alone or combined (a
-//! stray `/*` in a literal opens no comment). It catches the
+//! counted twice, and the larger count wins: in the text as written,
+//! and in the file's canonical token text (`lex`) plus its mentions in
+//! the file's comments. The canonical text is the file in Rust's
+//! lexical context with every comment and every character Rust lexes as
+//! whitespace dropped, each raw identifier's prefix dropped, literals
+//! kept as written, and, where two identifier characters would
+//! otherwise touch, one space where whitespace was, or where comments
+//! alone were a join that a token matches as a space or as nothing
+//! (`Sym::Join`, a symbol of its own, so no source character can read
+//! as one); each token is matched in the same spelling
+//! (`canonical_token`). So, in source rustc lexes, no comment, no
+//! whitespace (non-ASCII included) and no raw-identifier spelling
+//! splits or hides a listed token, alone or combined; two identifiers
+//! apart are never fused (a comment alone between them also matches
+//! as nothing, which can only add a match); a stray `/*` in a literal
+//! opens no comment; and a mention in a comment is counted beside the
+//! code, never in place of it. It catches the
 //! listed spellings; every libc import form that could rename them;
 //! every foreign block, every inline or global assembly and every
 //! textual include; every renaming import of the assembly or include
@@ -82,10 +92,7 @@
 //!   pointer;
 //! - wrappers in other crates;
 //! - raw machine bytes executed through the crate's own exec path (the
-//!   translator emits and runs guest code by design);
-//! - a spelling that rustfmt would rewrite (a doubled space inside a
-//!   token, a missing space before an equals sign), until
-//!   `cargo fmt --check` passes.
+//!   translator emits and runs guest code by design).
 //!
 //! Every token and every planted or pinned text is built with
 //! `concat!`, so this file holds no token literally, and it is scanned
@@ -149,18 +156,16 @@ const IMPORT: &[&str] = &[
 ];
 
 /// The textual include routes: the path attribute (plain, or inside
-/// `cfg_attr` after its predicate, on the predicate's line or, as
-/// rustfmt lays out a long `cfg_attr`, first on a line of its own),
-/// the include macro, and that macro renamed by import. The last form
-/// also reads as an include an assignment to a variable named `path`,
-/// or a named format argument `path = ...`, at the start of a line;
-/// that fails closed: rename it.
+/// `cfg_attr` after its predicate, in any layout: the canonical text
+/// joins rustfmt's vertical form of a long `cfg_attr` too), the include
+/// macro with any of its three delimiters, and that macro renamed by
+/// import. The second form also reads as an include a named format
+/// argument `path = ...` after a comma; that fails closed: rename it.
 const INCLUDE: &[&str] = &[
     concat!("#[", "path"),
     concat!(", path", " ="),
-    concat!("include", "!("),
+    concat!("include", "!"),
     concat!("include", " as"),
-    concat!("\n", "path", " ="),
 ];
 
 /// The foreign-block tokens. Edition 2024 requires every foreign block,
@@ -830,75 +835,184 @@ fn literal_end(text: &str, i: usize) -> Option<usize> {
     }
 }
 
-/// `text` as the token rules read it, in Rust's lexical context.
-/// Strings, raw strings and character literals are kept as written (a
-/// `/*`, `//`, `::` or `r#` inside one is text). Outside them:
-/// - comments are removed: block comments (`/* ... */`, nested) and
-///   line comments (the written text still counts any token in one);
-/// - a raw identifier's `r#` prefix is dropped (`r#kill` reads as
-///   `kill`);
-/// - each line's indentation is dropped (so a token can name the start
-///   of a line);
-/// - a path is joined across trivia: the whitespace (newlines
-///   included) and comments on either side of a `::` are removed, so
-///   `a :: /* c */ r#b` and `a:: // c` + newline + `b` both read as
-///   `a::b`.
-///
-/// Other whitespace is kept, so two identifiers are never fused. So,
-/// in source rustc lexes, none of these spellings can split or hide a
-/// listed path or token, alone or combined.
-fn normalize(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+/// True for a character Rust lexes as whitespace: the Reference's
+/// Pattern_White_Space, which is the ASCII space, tab, line feed,
+/// vertical tab, form feed and carriage return, and U+0085, U+200E,
+/// U+200F, U+2028 and U+2029.
+fn rust_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t'
+            | '\n'
+            | '\u{b}'
+            | '\u{c}'
+            | '\r'
+            | '\u{85}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// True for a character that continues an identifier.
+fn ident_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// The trivia dropped since the last piece of code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// None.
+    None,
+    /// Comments only.
+    Comment,
+    /// Whitespace, with or without comments.
+    Space,
+}
+
+/// One symbol of a canonical text. Its origin is part of its type, so a
+/// source character (any literal character included) can never read as
+/// a join, and a join is never a character.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sym {
+    /// A character of the source, or the one space that stands for
+    /// dropped whitespace between two identifier characters.
+    Char(char),
+    /// Comments that were the only trivia between two identifier
+    /// characters (`Gap::Comment`). Rust reads them as a separator; the
+    /// written text with the comment removed reads them as nothing (#2l
+    /// row 39). A token matches a join either way (`count_canonical`),
+    /// so neither reading hides a token.
+    Join,
+}
+
+/// Appends `piece`, which is code and never trivia, to the canonical
+/// text `out`. Between two identifier characters it first puts one
+/// space after dropped whitespace, or a `Sym::Join` after dropped
+/// comments alone, so two identifiers are never silently fused; it adds
+/// nothing anywhere else. It is the one spelling rule, for the files
+/// (`lex`) and for the tokens (`canonical_token`) alike.
+fn push_canonical(out: &mut Vec<Sym>, gap: &mut Gap, piece: &str) {
+    if matches!(out.last(), Some(&Sym::Char(c)) if ident_char(c))
+        && piece.chars().next().is_some_and(ident_char)
+    {
+        match *gap {
+            Gap::Space => out.push(Sym::Char(' ')),
+            Gap::Comment => out.push(Sym::Join),
+            Gap::None => {}
+        }
+    }
+    out.extend(piece.chars().map(Sym::Char));
+    *gap = Gap::None;
+}
+
+/// The occurrences of `token` (canonical, `canonical_token`) in the
+/// canonical text `code`, counted left to right without overlap, as
+/// `str::matches` counts them; a `Sym::Join` in `code` matches the
+/// token's space at that point, or else nothing.
+fn count_canonical(code: &[Sym], token: &[Sym]) -> usize {
+    // The length of `code` that a match of `token` at its start spans.
+    let span = |rest: &[Sym]| -> Option<usize> {
+        let (mut c, mut t) = (0, 0);
+        while t < token.len() {
+            match rest.get(c) {
+                Some(Sym::Join) if token[t] == Sym::Char(' ') => {
+                    c += 1;
+                    t += 1;
+                }
+                Some(Sym::Join) => c += 1,
+                Some(&s) if s == token[t] => {
+                    c += 1;
+                    t += 1;
+                }
+                _ => return None,
+            }
+        }
+        Some(c)
+    };
+    let (mut count, mut i) = (0, 0);
+    while i < code.len() {
+        match span(&code[i..]) {
+            Some(n) if n > 0 && code[i] != Sym::Join => {
+                count += 1;
+                i += n;
+            }
+            _ => i += 1,
+        }
+    }
+    count
+}
+
+/// The index just past the block comment that opens at `i`, nested
+/// ones included. One left unterminated runs to the end of the text,
+/// which rustc refuses anyway.
+fn block_comment_end(bytes: &[u8], i: usize) -> usize {
     let mut depth = 0usize;
-    let mut line_start = true;
-    // Set by a `::`: the trivia after it, up to the next token, is
-    // dropped.
-    let mut after_path = false;
+    let mut j = i;
+    while j < bytes.len() {
+        if bytes[j..].starts_with(b"/*") {
+            depth += 1;
+            j += 2;
+        } else if bytes[j..].starts_with(b"*/") {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// A file as the token rules read it, in Rust's lexical context
+/// (`literal_end`). `code` is its canonical text:
+/// - every comment, line or block (nested), is dropped;
+/// - every character Rust lexes as whitespace (`rust_space`) is
+///   dropped;
+/// - a raw identifier's `r#` prefix is dropped (it reads as the plain
+///   name);
+/// - strings, raw strings and character literals are kept as written
+///   (a `/*`, `//` or `r#` inside one is text);
+/// - between two identifier characters that would otherwise touch, one
+///   space goes where whitespace was, or a `Sym::Join` where comments
+///   alone were (`push_canonical`).
+///
+/// `comments` holds each comment as written.
+struct Lexed<'a> {
+    code: Vec<Sym>,
+    comments: Vec<&'a str>,
+}
+
+/// `text`, lexed (`Lexed`).
+fn lex(text: &str) -> Lexed<'_> {
+    let bytes = text.as_bytes();
+    let mut code = Vec::with_capacity(text.len());
+    let mut comments = Vec::new();
+    let mut gap = Gap::None;
     let mut i = 0;
     while i < bytes.len() {
-        if depth > 0 {
-            if bytes[i..].starts_with(b"/*") {
-                depth += 1;
-                i += 2;
-            } else if bytes[i..].starts_with(b"*/") {
-                depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(end) = literal_end(text, i) {
-            if !bytes[i..].starts_with(b"//") {
-                out.push_str(&text[i..end]);
-                line_start = false;
-                after_path = false;
+        if bytes[i..].starts_with(b"/*") {
+            let end = block_comment_end(bytes, i);
+            comments.push(&text[i..end]);
+            if gap == Gap::None {
+                gap = Gap::Comment;
             }
             i = end;
             continue;
         }
-        if bytes[i..].starts_with(b"/*") {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i..].starts_with(b"::") {
-            while out.ends_with([' ', '\t', '\r', '\n']) {
-                out.pop();
+        if let Some(end) = literal_end(text, i) {
+            if bytes[i..].starts_with(b"//") {
+                comments.push(&text[i..end]);
+                if gap == Gap::None {
+                    gap = Gap::Comment;
+                }
+            } else {
+                push_canonical(&mut code, &mut gap, &text[i..end]);
             }
-            out.push_str("::");
-            line_start = false;
-            after_path = true;
-            i += 2;
-            continue;
-        }
-        if after_path && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-            continue;
-        }
-        if line_start && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            i += 1;
+            i = end;
             continue;
         }
         if !ident_before(bytes, i)
@@ -910,11 +1024,32 @@ fn normalize(text: &str) -> String {
             i += 2;
             continue;
         }
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        line_start = ch == '\n';
-        after_path = false;
-        i += ch.len_utf8().max(1);
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if rust_space(ch) {
+            gap = Gap::Space;
+        } else {
+            push_canonical(&mut code, &mut gap, &text[i..i + ch.len_utf8()]);
+        }
+        i += ch.len_utf8();
+    }
+    Lexed { code, comments }
+}
+
+/// `token` in the canonical text's spelling (`push_canonical`): each
+/// run of whitespace dropped, or kept as one space between two
+/// identifier characters. (No listed token starts or ends with
+/// whitespace, so no token names a layout.)
+fn canonical_token(token: &str) -> Vec<Sym> {
+    let mut out = Vec::with_capacity(token.len());
+    let mut gap = Gap::None;
+    for (i, ch) in token.char_indices() {
+        if rust_space(ch) {
+            gap = Gap::Space;
+        } else {
+            push_canonical(&mut out, &mut gap, &token[i..i + ch.len_utf8()]);
+        }
     }
     out
 }
@@ -943,20 +1078,24 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
             not_declared: scanned.difference(&declared).cloned().collect(),
         });
     }
-    // Each token is counted in the text as written AND in its normalized
-    // form (`normalize`), and the larger count is used: a comment or a
-    // raw identifier that splits a token, or trivia between the segments
-    // of a path, is caught in the normalized form. normalize reads Rust's
-    // lexical context, so a `/*` inside a string, character literal or
-    // line comment is text and opens no comment: it cannot hide a token
-    // after it, split or not.
-    let normalized: Vec<String> = files.iter().map(|(_, text)| normalize(text)).collect();
+    // Each token is counted in the text as written AND in the file's
+    // canonical text (`lex`) plus its mentions in the file's comments,
+    // and the larger count is used. A comment, whitespace or a raw
+    // identifier that splits a token is caught in the canonical text,
+    // and a mention in a comment is counted beside the code, so it can
+    // never mask a split call. lex reads Rust's lexical context, so a
+    // `/*` inside a string, character literal or line comment is text
+    // and opens no comment: it cannot hide a token after it.
+    let lexed: Vec<Lexed<'_>> = files.iter().map(|(_, text)| lex(text)).collect();
     let occurrences = |index: usize, token: &str| -> usize {
-        files[index]
-            .1
-            .matches(token)
-            .count()
-            .max(normalized[index].matches(token).count())
+        let written = files[index].1.matches(token).count();
+        let code = count_canonical(&lexed[index].code, &canonical_token(token));
+        let mentions: usize = lexed[index]
+            .comments
+            .iter()
+            .map(|comment| comment.matches(token).count())
+            .sum();
+        written.max(code + mentions)
     };
     for rule in RULES {
         for (index, &(file, _)) in files.iter().enumerate() {
@@ -1608,7 +1747,7 @@ mod tests {
                     ")]\n",
                     "mod y {}\n"
                 ),
-                forbidden("include", INCLUDE[4]),
+                forbidden("include", INCLUDE[1]),
             ),
         ];
         for (row, defect, expected) in rows {
@@ -1992,6 +2131,239 @@ mod tests {
         assert!(
             failing.is_empty(),
             "ASSERT[#2t:rows] failing rows: {failing:?}; each row must give exactly its violations"
+        );
+    }
+
+    /// #2c: the canonical token text. Each of these is still the listed
+    /// token:
+    /// - a comment inside a spaced token or before a macro's `!`, with
+    ///   or without spaces around it (rows 51 to 54);
+    /// - a Rust whitespace character other than the ASCII space, tab,
+    ///   line feed and carriage return inside a token (rows 55 to 58);
+    /// - a doubled space, or a missing one, inside a token (rows 59 and
+    ///   60);
+    /// - a split call behind a comment mention in a pinned file: the
+    ///   mention and the call are counted apart, so neither masks the
+    ///   other (row 61);
+    /// - the include macro called with brackets or braces (rows 69 and
+    ///   70).
+    ///
+    /// The vertical path attribute at the line's first column is caught
+    /// by the comma form (row 62). A spaced token inside a literal still
+    /// counts, by the written text (row 63). The clean controls (rows 64
+    /// to 68 and 71) show that two identifiers apart stay apart, that a
+    /// literal is read as written (an actual U+0001 inside a raw string
+    /// included, row 68), and that an assignment to `path` at the first
+    /// column is no include (row 71). Every row is checked, and the
+    /// failing rows are named together.
+    #[test]
+    fn a_token_split_by_any_trivia_or_masked_by_a_comment_is_still_caught() {
+        let planted = |defect: &str| -> Vec<Violation> {
+            let text = format!("{CLEAN_HARNESS}{defect}");
+            check(&[
+                ("lib.rs", "pub mod harness;\n"),
+                ("harness.rs", text.as_str()),
+            ])
+        };
+        let forbidden = |rule_check: &'static str, token: &'static str| {
+            vec![Violation::Forbidden {
+                check: rule_check,
+                file: "harness.rs",
+                token,
+                count: 1,
+            }]
+        };
+        let clean = Vec::<Violation>::new;
+        // o1.rs with one plain wait call fewer than its pin, one mention
+        // of the call in a comment and one call split by a comment: the
+        // written text sees the mention and not the split call, so the
+        // two can trade; together they are one more than the pin.
+        let mut o1_masked = String::new();
+        for (tokens, count) in [
+            (KILL, O1_KILL),
+            (WAIT, O1_WAIT - 1),
+            (WAIT_PATH, O1_WAIT_PATH),
+            (PTRACE, O1_PTRACE),
+            (CHILD_WAIT, O1_CHILD_WAIT),
+        ] {
+            for _ in 0..count {
+                o1_masked.push_str(tokens[0]);
+                o1_masked.push('\n');
+            }
+        }
+        o1_masked.push_str("// a note on ");
+        o1_masked.push_str(WAIT[0]);
+        o1_masked.push('\n');
+        o1_masked.push_str(concat!(
+            "fn z() { unsafe { wait/* c */pid(0, ",
+            "core::ptr::null_mut(), 0) }; }\n"
+        ));
+        let rows = [
+            (
+                51,
+                planted(concat!(
+                    "unsafe /* c */ ext",
+                    "ern \"C\" {\n",
+                    "    fn kill(pid: i32, sig: i32) -> i32;\n",
+                    "}\n"
+                )),
+                forbidden("extern", EXTERN[0]),
+            ),
+            (
+                52,
+                planted(concat!(
+                    "fn s2() { unsafe { core::arch::as",
+                    "m /* c */ !(\"nop\") }; }\n"
+                )),
+                forbidden("asm", ASM[0]),
+            ),
+            (
+                53,
+                planted(concat!("incl", "ude /* c */ !(\"elsewhere.rs\");\n")),
+                forbidden("include", INCLUDE[2]),
+            ),
+            (
+                54,
+                planted(concat!(
+                    "use li",
+                    "bc/* c */as l;\n",
+                    "fn k4(pid: i32) { unsafe { l::kill(pid, 9) }; }\n"
+                )),
+                forbidden("import", IMPORT[2]),
+            ),
+            (
+                55,
+                planted(concat!(
+                    "fn k5(pid: i32) { unsafe { libc::\u{200e}",
+                    "kill(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                56,
+                planted(concat!(
+                    "fn k6(pid: i32) { unsafe { libc\u{c}::",
+                    "kill(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                57,
+                planted(concat!(
+                    "fn s7(pid: i32) { unsafe { libc\u{2028}::\u{2028}",
+                    "syscall(62, pid, 9) }; }\n"
+                )),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                58,
+                planted(concat!("unsafe\u{85}ext", "ern \"C\" {}\n")),
+                forbidden("extern", EXTERN[0]),
+            ),
+            (
+                59,
+                planted(concat!("unsafe  ext", "ern \"C\" {}\n")),
+                forbidden("extern", EXTERN[0]),
+            ),
+            (
+                60,
+                planted(concat!(
+                    "#[cfg_attr(all(), pa",
+                    "th= \"elsewhere\")] mod y {}\n"
+                )),
+                forbidden("include", INCLUDE[1]),
+            ),
+            (
+                61,
+                check(&[("lib.rs", "pub mod o1;\n"), ("o1.rs", o1_masked.as_str())]),
+                vec![Violation::Pinned {
+                    check: "wait",
+                    file: "o1.rs",
+                    count: O1_WAIT + 1,
+                    pinned: O1_WAIT,
+                }],
+            ),
+            (
+                62,
+                planted(concat!(
+                    "#[cfg_attr(\n",
+                    "all(),\n",
+                    "pa",
+                    "th = \"elsewhere.rs\"\n",
+                    ")]\n",
+                    "mod y {}\n"
+                )),
+                forbidden("include", INCLUDE[1]),
+            ),
+            (
+                63,
+                planted(concat!(
+                    "fn c3() -> &'static str {\n",
+                    "    \"a, pa",
+                    "th = b\"\n",
+                    "}\n"
+                )),
+                forbidden("include", INCLUDE[1]),
+            ),
+            (
+                64,
+                planted("fn c4() -> i32 {\n    let plasmas = 1;\n    plasmas\n}\n"),
+                clean(),
+            ),
+            (
+                65,
+                planted("fn c5() -> u8 {\n    unsafe_extern_helper()\n}\n"),
+                clean(),
+            ),
+            (
+                66,
+                planted("fn c6() -> i32 {\n    let asm = 1;\n    asm\n}\n"),
+                clean(),
+            ),
+            (
+                67,
+                planted(concat!(
+                    "fn c7() -> &'static str {\n",
+                    "    \"libc::\u{200e}",
+                    "kill\"\n",
+                    "}\n"
+                )),
+                clean(),
+            ),
+            (
+                68,
+                planted(concat!(
+                    "fn c8() -> &'static str {\n",
+                    "    r\"libc::\u{1}",
+                    "kill\"\n",
+                    "}\n"
+                )),
+                clean(),
+            ),
+            (
+                69,
+                planted(concat!("incl", "ude![\"elsewhere.rs\"];\n")),
+                forbidden("include", INCLUDE[2]),
+            ),
+            (
+                70,
+                planted(concat!("incl", "ude!{\"elsewhere.rs\"}\n")),
+                forbidden("include", INCLUDE[2]),
+            ),
+            (
+                71,
+                planted("fn c11() -> i32 {\n    let mut path = 0;\npath = 1;\n    path\n}\n"),
+                clean(),
+            ),
+        ];
+        let failing: Vec<i32> = rows
+            .iter()
+            .filter(|(_, found, expected)| found != expected)
+            .map(|&(row, _, _)| row)
+            .collect();
+        assert!(
+            failing.is_empty(),
+            "ASSERT[#2c:rows] failing rows: {failing:?}; each row must give exactly its violations"
         );
     }
 }
