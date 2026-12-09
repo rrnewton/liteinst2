@@ -33,7 +33,7 @@ use crate::types::{CacheKey, CountProfile, Generation, MappingEvent, RegionFacts
 pub const CODE_CAP: usize = 1 << 18;
 /// Block entries between pending-signal polls (progress bound).
 pub const POLL_BUDGET: u64 = 16384;
-const PAGE: usize = 4096;
+pub(crate) const PAGE: usize = 4096;
 
 core::arch::global_asm!(
     ".global liteinst_jit_enter",
