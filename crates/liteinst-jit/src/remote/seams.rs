@@ -1,8 +1,8 @@
 //! The remote engine's kill-capable test seams (test seams only): the
 //! tracer's own signals to its traced child, moved here from
 //! `remote.rs` by pure code motion so that the engine's module holds
-//! no kill call (only the owned child is killed and reaped, outside
-//! these seams; the source guard, `crate::source_guard`,
+//! no kill call (only the owned child and the O1 oracle, o1.rs, kill
+//! and reap, outside these seams; the source guard, `crate::source_guard`,
 //! checks it). Each function is the call that stood at its seam sites,
 //! unchanged; it returns the errno of a failed call, read right after
 //! it, and the caller names the refusal as before.

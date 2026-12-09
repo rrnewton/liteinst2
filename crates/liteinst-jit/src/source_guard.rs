@@ -1,12 +1,13 @@
-//! Source guard #2 (since W1 K1): one unit
-//! test that reads every module of this crate as text and checks where
-//! the calls that can kill, detach, wait on, raw-ptrace or single-step a
-//! thread may appear.
+//! Source guard #2 (since W1 K1): one unit test that reads every module
+//! of this crate as text and checks where the calls that can kill,
+//! detach, wait on, raw-ptrace, single-step or call by number a thread
+//! may appear, and that no module can rename, hide or bring in such a
+//! call past the scan.
 //!
 //! The rules, over every module the crate declares:
 //! - the kill and detach tokens (`KILL`) appear only in `owned.rs` and
 //!   `remote/seams.rs`;
-//! - the wait token (`WAIT`) only in `owned.rs`, `tracee.rs` and
+//! - the wait tokens (`WAIT`) only in `owned.rs`, `tracee.rs` and
 //!   `remote/seams.rs`;
 //! - the raw ptrace tokens (`PTRACE`; a numeric request, 8 to kill or
 //!   17 to detach, needs one) only in `tracee.rs`, `owned.rs` and
@@ -17,10 +18,22 @@
 //!   table test); `remote.rs` holds none, because it runs each original
 //!   instruction to a planted int3 (I11's one counted path is pinned by
 //!   the plant rule instead);
-//! - the raw syscall token (`SYSCALL`; a call by number reaches kill,
-//!   tkill, ptrace or wait4 without any token above) only in
+//! - the libc call-by-number token (`SYSCALL`) only in
 //!   `remote/seams.rs`, and exactly once in `exec.rs` (its CET
 //!   shadow-stack status probe, pinned at `EXEC_SYSCALL`);
+//! - `IMPORT`: no module imports from libc by group, by glob or under
+//!   another crate name, so no import can rename a listed call;
+//! - `INCLUDE`: no module brings in text by a path attribute (plain or
+//!   inside `cfg_attr`), by the textual include macro, or by that macro
+//!   renamed;
+//! - `EXTERN`: no module declares a foreign block or a link name,
+//!   except `exec.rs`'s pinned ones (`EXEC_EXTERN`);
+//! - `ASM`: no module holds inline or global assembly, or the assembly
+//!   macro renamed, except `exec.rs`'s pinned three (`EXEC_ASM`): a raw
+//!   syscall instruction needs one, and would pass every rule above;
+//! - `MACRO`: no module defines a local macro, which could assemble any
+//!   token from pieces;
+//! - `DYNAMIC`: no module looks a symbol up at run time;
 //! - `o1.rs`, the independent O1 oracle, holds the kill, wait and raw
 //!   ptrace groups at exactly its pinned counts (`O1_KILL`, `O1_WAIT`,
 //!   `O1_PTRACE`);
@@ -33,54 +46,141 @@
 //!   oracle's pinned two (`CHILD_WAIT`); `owned.rs`'s two pidfd raw
 //!   syscalls (`OWNED_SYSCALL`); the engine's one release call and one
 //!   finish call on an owned child, each pinned in `remote.rs`
-//!   (`RELEASE_REAPED`, `OWNED_FINISH`); and exact-text pins (`PINNED_TEXT`): the
-//!   custody's drop link, the pidfd kill, and the two memory-classifier
-//!   call sites;
+//!   (`RELEASE_REAPED`, `OWNED_FINISH`); and exact-text pins
+//!   (`PINNED_TEXT`): the custody's drop link, the pidfd kill, the two
+//!   memory-classifier call sites, and `exec.rs`'s three assembly items,
+//!   two foreign blocks and one call by number, each present exactly
+//!   once, so an edit inside one is caught even when no count moves;
 //! - the modules the scan reads are exactly the modules the crate
-//!   declares: `lib.rs` plus every file module (`mod NAME;`) that any
-//!   scanned file declares, so a new module cannot escape the scan.
+//!   declares: `lib.rs` plus every file module (`mod NAME;`, a raw
+//!   identifier included) that any scanned file declares, so a new
+//!   module cannot escape the scan.
 //!
-//! Every token is built with `concat!`, so this file holds none
-//! literally, and it is scanned like every other module. The checking
-//! logic is one function over (file, text) pairs, so the test runs it
-//! on planted inputs before it runs it on the crate.
+//! What it proves, and what it does not. The scan reads
+//! rustfmt-formatted source as text; it is not a parser. Each token is
+//! counted in the text as written and in Rust's lexical context with
+//! comments removed, raw-identifier prefixes dropped, each line's
+//! indentation dropped and each path joined across the whitespace and
+//! comments around its `::`, outside strings and character literals
+//! (`normalize`), the larger count winning. So, in source rustc lexes,
+//! none of these spellings splits or hides one, alone or combined (a
+//! stray `/*` in a literal opens no comment). It catches the
+//! listed spellings; every libc import form that could rename them;
+//! every foreign block, every inline or global assembly and every
+//! textual include; every renaming import of the assembly or include
+//! macro; every local macro; a run-time symbol lookup through the three
+//! dynamic-loader calls; every kill by libc's queued-signal call and
+//! every reap through libc's wait family, the import form included; and
+//! every raw-identifier module. A change inside `o1.rs`'s or
+//! `remote.rs`'s existing items that keeps the pinned count is not
+//! caught; those files hold no raw syscall instruction and no foreign
+//! block. Out of its reach, by name:
+//! - spawning a kill program, or any program, through
+//!   `std::process::Command`;
+//! - symbol resolution by other means: `dl_iterate_phdr`, an ELF walk
+//!   of `/proc/self/maps`, or arithmetic on a permitted libc function
+//!   pointer;
+//! - wrappers in other crates;
+//! - raw machine bytes executed through the crate's own exec path (the
+//!   translator emits and runs guest code by design);
+//! - a spelling that rustfmt would rewrite (a doubled space inside a
+//!   token, a missing space before an equals sign), until
+//!   `cargo fmt --check` passes.
+//!
+//! Every token and every planted or pinned text is built with
+//! `concat!`, so this file holds no token literally, and it is scanned
+//! like every other module. The checking logic is one function over
+//! (file, text) pairs, so the test runs it on planted inputs before it
+//! runs it on the crate.
 
 use std::collections::BTreeSet;
 
-/// The kill and detach tokens.
+/// The kill and detach tokens. The libc kill path is the third: the
+/// planted inputs name it as `KILL[2]`.
 const KILL: &[&str] = &[
     concat!("PTRACE_", "KILL"),
     concat!("PTRACE_", "DETACH"),
-    concat!("libc::", "kill("),
+    concat!("libc::", "kill"),
     concat!("SYS_", "tkill"),
     concat!("SYS_", "tgkill"),
     concat!("tg", "kill("),
     concat!("pidfd_", "send_signal"),
+    concat!("libc::", "tgkill"),
+    concat!("libc::", "sigqueue"),
 ];
 
-/// The wait tokens. The waitpid call is the first: the planted inputs
-/// build their wait calls from `WAIT[0]`. (No token is spelled out in
-/// a comment here: the file is scanned too.)
+/// The wait call tokens. The waitpid call is the first: the planted
+/// inputs build their wait calls from `WAIT[0]`. (No token is spelled
+/// out in a comment here: the file is scanned too.)
 const WAIT: &[&str] = &[
     concat!("wait", "pid("),
     concat!("wait", "4("),
     concat!("wait", "id("),
 ];
 
-/// The raw ptrace tokens.
-const PTRACE: &[&str] = &[
-    concat!("libc::", "ptrace("),
-    concat!("nix::sys::", "ptrace"),
-];
+/// The libc path prefix of the whole wait family, so an import or a
+/// function pointer of any of them is caught too. It is its own rule,
+/// pinned apart from the call tokens, so each pin counts reaps in one
+/// spelling and a trade between spellings breaks both.
+const WAIT_PATH: &[&str] = &[concat!("libc::", "wait")];
+
+/// The raw ptrace tokens, as paths without the call's parenthesis, so
+/// an import or a function pointer is caught too.
+const PTRACE: &[&str] = &[concat!("libc::", "ptrace"), concat!("nix::sys::", "ptrace")];
 
 /// The single-step token.
 const STEP: &[&str] = &[concat!("single_", "step(")];
 
-/// The raw syscall token: a call by number (the kill, thread-kill,
-/// ptrace, wait4 or waitid numbers, ...) needs one, and would pass
-/// every other rule. (This comment names no token: the file is
+/// The libc call-by-number token, as a path, so an import is caught
+/// too. A call by number through libc (the kill, thread-kill, ptrace,
+/// wait4 or waitid numbers, ...) needs it, and would pass every kill,
+/// wait and ptrace rule. The other route to a call by number, a raw
+/// syscall instruction, needs assembly, which `ASM` forbids outside
+/// `exec.rs`'s pinned items. (This comment names no token: the file is
 /// scanned too.)
-const SYSCALL: &[&str] = &[concat!("libc::", "syscall(")];
+const SYSCALL: &[&str] = &[concat!("libc::", "syscall")];
+
+/// The libc import forms that could rename a listed call: a group, a
+/// glob, and the crate under another name.
+const IMPORT: &[&str] = &[
+    concat!("libc::", "{"),
+    concat!("libc::", "*"),
+    concat!("libc ", "as"),
+];
+
+/// The textual include routes: the path attribute (plain, or inside
+/// `cfg_attr` after its predicate, on the predicate's line or, as
+/// rustfmt lays out a long `cfg_attr`, first on a line of its own),
+/// the include macro, and that macro renamed by import. The last form
+/// also reads as an include an assignment to a variable named `path`,
+/// or a named format argument `path = ...`, at the start of a line;
+/// that fails closed: rename it.
+const INCLUDE: &[&str] = &[
+    concat!("#[", "path"),
+    concat!(", path", " ="),
+    concat!("include", "!("),
+    concat!("include", " as"),
+    concat!("\n", "path", " ="),
+];
+
+/// The foreign-block tokens. Edition 2024 requires every foreign block,
+/// of every ABI, to be marked unsafe, so the first token covers them
+/// all; the second is a link name, which renames a foreign symbol.
+const EXTERN: &[&str] = &[concat!("unsafe ", "extern"), concat!("link_", "name")];
+
+/// The assembly tokens: the macro (global assembly included) and the
+/// macro renamed by import (the global and naked forms included).
+const ASM: &[&str] = &[concat!("as", "m!"), concat!("asm", " as")];
+
+/// A local macro definition.
+const MACRO: &[&str] = &[concat!("macro_", "rules")];
+
+/// The run-time symbol lookups.
+const DYNAMIC: &[&str] = &[
+    concat!("dl", "sym"),
+    concat!("dl", "vsym"),
+    concat!("dl", "open"),
+];
 
 // `owned.rs`'s pinned count of the raw syscall token (W1 K1'): exactly
 // its two pidfd calls, `pidfd_open` at spawn and the kill through the
@@ -134,6 +234,134 @@ const OWNED_FINISH: &[&str] = &[concat!(".finish(", "crate::owned::")];
 /// call) and the #12x table test's one request. Nothing else may enter.
 const CHECKED_STEP: usize = 3;
 
+// The exact texts of `exec.rs`'s pinned items, each the whole of the
+// stated lines (unchanged since 750d3672), final
+// newline included. Each must occur EXACTLY ONCE in `exec.rs`: an edit
+// inside one makes it occur 0 times.
+
+/// `exec.rs` lines 38-102: the entry bridge, global assembly.
+const EXEC_ASM_BRIDGE: &str = concat!(
+    "core::arch::global_as",
+    "m!(\n",
+    "    \".global liteinst_jit_enter\",\n",
+    "    \"liteinst_jit_enter:\",\n",
+    "    \"mov [rdi + {host_rsp}], rsp\",\n",
+    "    \"mov [rdi + {host_rbx}], rbx\",\n",
+    "    \"mov [rdi + {host_rbp}], rbp\",\n",
+    "    \"mov [rdi + {host_r12}], r12\",\n",
+    "    \"mov [rdi + {host_r13}], r13\",\n",
+    "    \"mov [rdi + {host_r14}], r14\",\n",
+    "    \"mov [rdi + {host_r15}], r15\",\n",
+    "    // Build the iret frame on the HOST stack (SS, guest RSP, guest\n",
+    "    // RFLAGS, CS, entry) so entry writes no guest memory at all,\n",
+    "    // including the red zone below guest RSP.\n",
+    "    \"xor eax, eax\",\n",
+    "    \"mov ax, ss\",\n",
+    "    \"push rax\",\n",
+    "    \"push qword ptr [rdi + {rsp}]\",\n",
+    "    \"push qword ptr [rdi + {flags}]\",\n",
+    "    \"xor eax, eax\",\n",
+    "    \"mov ax, cs\",\n",
+    "    \"push rax\",\n",
+    "    \"push rsi\",\n",
+    "    \"mov rax, [rdi + {rax}]\",\n",
+    "    \"mov rbx, [rdi + {rbx}]\",\n",
+    "    \"mov rcx, [rdi + {rcx}]\",\n",
+    "    \"mov rdx, [rdi + {rdx}]\",\n",
+    "    \"mov rsi, [rdi + {rsi}]\",\n",
+    "    \"mov rbp, [rdi + {rbp}]\",\n",
+    "    \"mov r8, [rdi + {r8}]\",\n",
+    "    \"mov r9, [rdi + {r9}]\",\n",
+    "    \"mov r10, [rdi + {r10}]\",\n",
+    "    \"mov r11, [rdi + {r11}]\",\n",
+    "    \"mov r12, [rdi + {r12}]\",\n",
+    "    \"mov r13, [rdi + {r13}]\",\n",
+    "    \"mov r14, [rdi + {r14}]\",\n",
+    "    \"mov r15, [rdi + {r15}]\",\n",
+    "    \"mov rdi, [rdi + {rdi}]\",\n",
+    "    \"iretq\",\n",
+    "    \".global liteinst_jit_enter_end\",\n",
+    "    \"liteinst_jit_enter_end:\",\n",
+    "    host_rsp = const OFF_HOST_RSP,\n",
+    "    host_rbx = const OFF_HOST_RBX,\n",
+    "    host_rbp = const OFF_HOST_RBP,\n",
+    "    host_r12 = const OFF_HOST_R12,\n",
+    "    host_r13 = const OFF_HOST_R13,\n",
+    "    host_r14 = const OFF_HOST_R14,\n",
+    "    host_r15 = const OFF_HOST_R15,\n",
+    "    flags = const OFF_STATE + ST_RFLAGS,\n",
+    "    rsp = const OFF_STATE + ST_RSP,\n",
+    "    rax = const OFF_STATE + ST_RAX,\n",
+    "    rbx = const OFF_STATE + ST_RBX,\n",
+    "    rcx = const OFF_STATE + ST_RCX,\n",
+    "    rdx = const OFF_STATE + ST_RDX,\n",
+    "    rsi = const OFF_STATE + ST_RSI,\n",
+    "    rdi = const OFF_STATE + ST_RDI,\n",
+    "    rbp = const OFF_STATE + ST_RBP,\n",
+    "    r8 = const OFF_STATE + ST_R8,\n",
+    "    r9 = const OFF_STATE + ST_R9,\n",
+    "    r10 = const OFF_STATE + ST_R10,\n",
+    "    r11 = const OFF_STATE + ST_R11,\n",
+    "    r12 = const OFF_STATE + ST_R12,\n",
+    "    r13 = const OFF_STATE + ST_R13,\n",
+    "    r14 = const OFF_STATE + ST_R14,\n",
+    "    r15 = const OFF_STATE + ST_R15,\n",
+    ");\n",
+);
+
+/// `exec.rs` lines 333-342: the PMU ioctl, the crate's one raw syscall
+/// instruction, with RAX fixed at the ioctl number.
+const EXEC_ASM_PMU_IOCTL: &str = concat!(
+    "        core::arch::as",
+    "m!(\n",
+    "            \"syscall\",\n",
+    "            inlateout(\"rax\") libc::SYS_ioctl => _,\n",
+    "            in(\"rdi\") i64::from(fd),\n",
+    "            in(\"rsi\") req,\n",
+    "            in(\"rdx\") 0u64,\n",
+    "            lateout(\"rcx\") _,\n",
+    "            lateout(\"r11\") _,\n",
+    "            options(nostack),\n",
+    "        );\n",
+);
+
+/// `exec.rs` line 529: the direction-flag clear.
+const EXEC_ASM_CLD: &str = concat!("        core::arch::as", "m!(\"cld\");\n");
+
+/// `exec.rs` lines 104-107: the foreign block of the entry bridge's two
+/// symbols.
+const EXEC_EXTERN_BRIDGE: &str = concat!(
+    "unsafe ext",
+    "ern \"C\" {\n",
+    "    fn liteinst_jit_enter(data: *mut JitData, entry: *const u8);\n",
+    "    fn liteinst_jit_enter_end();\n",
+    "}\n",
+);
+
+/// `exec.rs` lines 482-486: the foreign block of the sigjmp pair, one
+/// of them by link name.
+const EXEC_EXTERN_SIGJMP: &str = concat!(
+    "unsafe ext",
+    "ern \"C\" {\n",
+    "    #[link_",
+    "name = \"__sigsetjmp\"]\n",
+    "    fn sigsetjmp_raw(env: *mut u8, savemask: i32) -> i32;\n",
+    "    fn siglongjmp(env: *mut u8, val: i32) -> !;\n",
+    "}\n",
+);
+
+/// `exec.rs` lines 898-902: the one call by number,
+/// `cet_shadow_stack_active`'s `arch_prctl` status query. Its number
+/// cannot be edited in place unnoticed.
+const EXEC_SYSCALL_CET: &str = concat!(
+    "        libc::sys",
+    "call(\n",
+    "            libc::SYS_arch_prctl,\n",
+    "            ARCH_SHSTK_STATUS,\n",
+    "            core::ptr::addr_of_mut!(features),\n",
+    "        )\n",
+);
+
 /// Exact texts that must each occur exactly once in their file when the
 /// file is scanned: a NEW guard rule kind at W1 K1'.
 /// An exact-text pin fails closed when the code is reformatted; that is
@@ -172,14 +400,40 @@ const PINNED_TEXT: &[(&str, &str, &str)] = &[
         "remote.rs",
         concat!("let slot = self.read_return_slot(", "state.rsp)?;"),
     ),
+    // `exec.rs`'s three assembly items, two foreign blocks and one call
+    // by number, each by its exact text, so an edit inside one is caught
+    // even when no count moves.
+    ("asm", "exec.rs", EXEC_ASM_BRIDGE),
+    ("asm", "exec.rs", EXEC_ASM_PMU_IOCTL),
+    ("asm", "exec.rs", EXEC_ASM_CLD),
+    ("extern", "exec.rs", EXEC_EXTERN_BRIDGE),
+    ("extern", "exec.rs", EXEC_EXTERN_SIGJMP),
+    ("syscall", "exec.rs", EXEC_SYSCALL_CET),
 ];
 
 // `exec.rs`'s pinned count of the raw syscall token: its one call is
 // `cet_shadow_stack_active`, an `arch_prctl(ARCH_SHSTK_STATUS)` query that
 // reads the CET shadow-stack state into a local and can kill, wait on or
 // trace nothing. Pinned at exactly this count (since W1 K1), so a
-// second raw syscall cannot enter `exec.rs` unnoticed.
+// second raw syscall cannot enter `exec.rs` unnoticed. Its text is
+// pinned too (`EXEC_SYSCALL_CET`).
 const EXEC_SYSCALL: usize = 1;
+
+// `exec.rs`'s pinned count of the foreign-block tokens: its two foreign
+// blocks, one declaring the entry bridge's two symbols, which this
+// crate's own global assembly defines, and one declaring the sigjmp
+// pair, which the libc crate does not export (one of the two by link
+// name): two block markers and one link name. None of them can kill,
+// wait on or trace a thread. Their texts are pinned too.
+const EXEC_EXTERN: usize = 3;
+
+// `exec.rs`'s pinned count of the assembly tokens: the entry bridge
+// (global assembly; register save and restore, no syscall instruction),
+// the PMU ioctl (the crate's one raw syscall instruction, with RAX fixed
+// at the ioctl number on a caller-owned perf fd; test seams only) and the
+// direction-flag clear. None of them can kill, wait on or trace a
+// thread. Their texts are pinned too.
+const EXEC_ASM: usize = 3;
 
 // `o1.rs`'s pinned counts of the kill, wait and raw ptrace groups, each
 // group's tokens counted together, comments included. The O1 oracle
@@ -191,12 +445,15 @@ const EXEC_SYSCALL: usize = 1;
 // from `o1.rs` as it stands at liteinst2 main f09e8b50: the kill group
 // is three process kills by ptrace request (one at the end of each run
 // function, and one in the step-by-breakpoint failure path that
-// 2ea49630 added) and one arrival signal; the wait token is at eight
-// calls (2ea49630 added two reaps); the raw ptrace token is its one
-// local request wrapper. Re-declared for W1 K1' from the
-// counts of main's o1.rs, raised by new oracle calls, not loosened.
+// 2ea49630 added) and one arrival signal; the wait calls are its eight
+// reaps (2ea49630 added two), and the libc wait path is in exactly those
+// eight calls, each pinned apart (`O1_WAIT`, `O1_WAIT_PATH`); the raw ptrace token is its one
+// local request wrapper. Re-declared at W1 K1' and K2' from the counts
+// of main's o1.rs: raised by new oracle calls; the wait path is a second,
+// separate pin. Not loosened.
 const O1_KILL: usize = 4;
 const O1_WAIT: usize = 8;
+const O1_WAIT_PATH: usize = 8;
 const O1_PTRACE: usize = 1;
 
 /// One token rule. A file in `allowed` may hold the tokens freely; a
@@ -222,6 +479,12 @@ const RULES: &[Rule] = &[
         tokens: WAIT,
         allowed: &["owned.rs", "tracee.rs", "remote/seams.rs"],
         pinned: &[("o1.rs", O1_WAIT)],
+    },
+    Rule {
+        check: "wait-path",
+        tokens: WAIT_PATH,
+        allowed: &["owned.rs", "tracee.rs", "remote/seams.rs"],
+        pinned: &[("o1.rs", O1_WAIT_PATH)],
     },
     Rule {
         check: "ptrace",
@@ -302,6 +565,42 @@ const RULES: &[Rule] = &[
         allowed: &["remote/seams.rs"],
         pinned: &[("exec.rs", EXEC_SYSCALL), ("owned.rs", OWNED_SYSCALL)],
     },
+    Rule {
+        check: "import",
+        tokens: IMPORT,
+        allowed: &[],
+        pinned: &[],
+    },
+    Rule {
+        check: "include",
+        tokens: INCLUDE,
+        allowed: &[],
+        pinned: &[],
+    },
+    Rule {
+        check: "extern",
+        tokens: EXTERN,
+        allowed: &[],
+        pinned: &[("exec.rs", EXEC_EXTERN)],
+    },
+    Rule {
+        check: "asm",
+        tokens: ASM,
+        allowed: &[],
+        pinned: &[("exec.rs", EXEC_ASM)],
+    },
+    Rule {
+        check: "macro",
+        tokens: MACRO,
+        allowed: &[],
+        pinned: &[],
+    },
+    Rule {
+        check: "dynamic",
+        tokens: DYNAMIC,
+        allowed: &[],
+        pinned: &[],
+    },
 ];
 
 /// Every module of the crate, by its path under `src/`, as text. The
@@ -316,10 +615,12 @@ const MODULES: &[(&str, &str)] = &[
     ("handler.rs", include_str!("handler.rs")),
     ("harness.rs", include_str!("harness.rs")),
     ("indirect.rs", include_str!("indirect.rs")),
+    ("inject.rs", include_str!("inject.rs")),
     ("o1.rs", include_str!("o1.rs")),
     ("owned.rs", include_str!("owned.rs")),
     ("pcmap.rs", include_str!("pcmap.rs")),
     ("placement.rs", include_str!("placement.rs")),
+    ("procfs.rs", include_str!("procfs.rs")),
     ("recovery.rs", include_str!("recovery.rs")),
     ("refuse.rs", include_str!("refuse.rs")),
     ("remote.rs", include_str!("remote.rs")),
@@ -418,8 +719,10 @@ fn rule(check: &str) -> &'static Rule {
 }
 
 /// The file modules that `text` declares (`mod NAME;`, after any
-/// attributes and visibility on the same line), by name. Inline
-/// modules (`mod NAME {`) are not file modules and are skipped.
+/// attributes and visibility on the same line), by name. A raw
+/// identifier (`r#` before the name) declares the module of the plain
+/// name. Inline modules (`mod NAME {`) are not file modules and are
+/// skipped.
 fn declared_file_modules(text: &str) -> Vec<&str> {
     let mut names = Vec::new();
     for line in text.lines() {
@@ -443,6 +746,7 @@ fn declared_file_modules(text: &str) -> Vec<&str> {
             continue;
         };
         let after = after.trim_start();
+        let after = after.strip_prefix("r#").unwrap_or(after);
         let end = after
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
@@ -452,6 +756,167 @@ fn declared_file_modules(text: &str) -> Vec<&str> {
         }
     }
     names
+}
+
+/// True when the byte before `i` continues an identifier.
+fn ident_before(bytes: &[u8], i: usize) -> bool {
+    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+}
+
+/// If a line comment, a string, a raw string (with its `b` or `c`
+/// prefix) or a character literal starts at `i` (outside any block
+/// comment), the index just past it, else `None`. This is Rust's own
+/// lexical context, so a `/*` or `r#` inside one is text, never a
+/// comment opener or a raw identifier. A line comment ends before its
+/// newline. One left unterminated runs to the end of the text, which
+/// rustc refuses anyway. A quote that starts no character literal is
+/// a lifetime or a label.
+fn literal_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let rest = &bytes[i..];
+    if rest.starts_with(b"//") {
+        return Some(
+            rest.iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |p| i + p),
+        );
+    }
+    let raw_open =
+        if !ident_before(bytes, i) && (rest.starts_with(b"br") || rest.starts_with(b"cr")) {
+            Some(i + 2)
+        } else if !ident_before(bytes, i) && rest.starts_with(b"r") {
+            Some(i + 1)
+        } else {
+            None
+        };
+    if let Some(j) = raw_open {
+        let hashes = bytes[j..].iter().take_while(|&&b| b == b'#').count();
+        if bytes.get(j + hashes) == Some(&b'"') {
+            let mut close = vec![b'"'];
+            close.resize(hashes + 1, b'#');
+            let body = j + hashes + 1;
+            return Some(
+                bytes[body..]
+                    .windows(close.len())
+                    .position(|w| w == close.as_slice())
+                    .map_or(bytes.len(), |p| body + p + close.len()),
+            );
+        }
+    }
+    match rest.first() {
+        Some(b'"') => {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'"' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            Some(bytes.len())
+        }
+        Some(b'\'') if rest.get(1) == Some(&b'\\') => {
+            let close = bytes[(i + 3).min(bytes.len())..]
+                .iter()
+                .position(|&b| b == b'\'');
+            Some(close.map_or(bytes.len(), |p| i + 3 + p + 1))
+        }
+        Some(b'\'') => {
+            let ch = text.get(i + 1..)?.chars().next()?;
+            let after = i + 1 + ch.len_utf8();
+            (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+        }
+        _ => None,
+    }
+}
+
+/// `text` as the token rules read it, in Rust's lexical context.
+/// Strings, raw strings and character literals are kept as written (a
+/// `/*`, `//`, `::` or `r#` inside one is text). Outside them:
+/// - comments are removed: block comments (`/* ... */`, nested) and
+///   line comments (the written text still counts any token in one);
+/// - a raw identifier's `r#` prefix is dropped (`r#kill` reads as
+///   `kill`);
+/// - each line's indentation is dropped (so a token can name the start
+///   of a line);
+/// - a path is joined across trivia: the whitespace (newlines
+///   included) and comments on either side of a `::` are removed, so
+///   `a :: /* c */ r#b` and `a:: // c` + newline + `b` both read as
+///   `a::b`.
+///
+/// Other whitespace is kept, so two identifiers are never fused. So,
+/// in source rustc lexes, none of these spellings can split or hide a
+/// listed path or token, alone or combined.
+fn normalize(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    let mut line_start = true;
+    // Set by a `::`: the trivia after it, up to the next token, is
+    // dropped.
+    let mut after_path = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if depth > 0 {
+            if bytes[i..].starts_with(b"/*") {
+                depth += 1;
+                i += 2;
+            } else if bytes[i..].starts_with(b"*/") {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(end) = literal_end(text, i) {
+            if !bytes[i..].starts_with(b"//") {
+                out.push_str(&text[i..end]);
+                line_start = false;
+                after_path = false;
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i..].starts_with(b"::") {
+            while out.ends_with([' ', '\t', '\r', '\n']) {
+                out.pop();
+            }
+            out.push_str("::");
+            line_start = false;
+            after_path = true;
+            i += 2;
+            continue;
+        }
+        if after_path && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        if line_start && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+            continue;
+        }
+        if !ident_before(bytes, i)
+            && bytes[i..].starts_with(b"r#")
+            && bytes
+                .get(i + 2)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        {
+            i += 2;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        line_start = ch == '\n';
+        after_path = false;
+        i += ch.len_utf8().max(1);
+    }
+    out
 }
 
 /// Every broken rule in `files` (path under `src/`, text), in a fixed
@@ -478,8 +943,23 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
             not_declared: scanned.difference(&declared).cloned().collect(),
         });
     }
+    // Each token is counted in the text as written AND in its normalized
+    // form (`normalize`), and the larger count is used: a comment or a
+    // raw identifier that splits a token, or trivia between the segments
+    // of a path, is caught in the normalized form. normalize reads Rust's
+    // lexical context, so a `/*` inside a string, character literal or
+    // line comment is text and opens no comment: it cannot hide a token
+    // after it, split or not.
+    let normalized: Vec<String> = files.iter().map(|(_, text)| normalize(text)).collect();
+    let occurrences = |index: usize, token: &str| -> usize {
+        files[index]
+            .1
+            .matches(token)
+            .count()
+            .max(normalized[index].matches(token).count())
+    };
     for rule in RULES {
-        for &(file, text) in files {
+        for (index, &(file, _)) in files.iter().enumerate() {
             if rule.allowed.contains(&file) {
                 continue;
             }
@@ -487,7 +967,7 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
                 let count: usize = rule
                     .tokens
                     .iter()
-                    .map(|token| text.matches(*token).count())
+                    .map(|token| occurrences(index, token))
                     .sum();
                 if count != pinned {
                     found.push(Violation::Pinned {
@@ -500,7 +980,7 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
                 continue;
             }
             for &token in rule.tokens {
-                let count = text.matches(token).count();
+                let count = occurrences(index, token);
                 if count > 0 {
                     found.push(Violation::Forbidden {
                         check: rule.check,
@@ -536,11 +1016,19 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
 mod tests {
     use super::*;
 
-    /// #2: the I3 and I11 token rules hold over every module of the
-    /// crate, and the scan reads exactly the modules the crate
-    /// declares. Planted inputs first prove that the checking function
-    /// reports a violation by file and token, that it allows by file,
-    /// and that `o1.rs`'s pins are exact.
+    /// The clean synthetic module of the planted cases: it passes every
+    /// rule on its own.
+    const CLEAN_HARNESS: &str = "fn clean(pid: i32) -> i32 {\n    pid\n}\n";
+
+    /// #2: the I3 and I11 token rules, the import, include,
+    /// foreign-block, assembly, macro and dynamic rules, and the
+    /// exact-text pins hold over every module of the crate, and the scan
+    /// reads exactly the modules the crate declares. Planted inputs
+    /// first prove that the checking function reports a violation by
+    /// file and token, that it allows by file, that `o1.rs`'s and
+    /// `exec.rs`'s pins are exact, and that each route is caught: each
+    /// planted set is a clean set plus exactly one defect, judged by its
+    /// whole violation list.
     #[test]
     fn kill_detach_and_wait_calls_live_only_in_owned_tracee_and_seams() {
         // A kill call planted in a module outside the allowed set is
@@ -601,6 +1089,7 @@ mod tests {
         for (tokens, count) in [
             (KILL, O1_KILL),
             (WAIT, O1_WAIT),
+            (WAIT_PATH, O1_WAIT_PATH),
             (PTRACE, O1_PTRACE),
             (CHILD_WAIT, O1_CHILD_WAIT),
         ] {
@@ -646,9 +1135,12 @@ mod tests {
             }
             s.push_str(link);
             s.push('\n');
-            for &(_, _, text) in &PINNED_TEXT[3..] {
-                s.push_str(text);
-                s.push('\n');
+            // remote.rs's other text pins (the drop link is `link`).
+            for &(check_name, file, text) in PINNED_TEXT {
+                if file == "remote.rs" && check_name != "drop-link" {
+                    s.push_str(text);
+                    s.push('\n');
+                }
             }
             s
         };
@@ -865,6 +1357,386 @@ mod tests {
             }],
             "ASSERT[#2:planted] a declared module outside the scan must be reported"
         );
+
+        // The planted rows of the import, include, foreign-block, assembly,
+        // macro and dynamic rules. The clean set
+        // first: it gives no violation.
+        let clean_set = [
+            ("lib.rs", "pub mod harness;\n"),
+            ("harness.rs", CLEAN_HARNESS),
+        ];
+        assert_eq!(
+            check(&clean_set),
+            Vec::<Violation>::new(),
+            "ASSERT[#2:planted] the clean synthetic set must give no violation"
+        );
+        // Each row adds ONE defect to the clean harness.rs, and its whole
+        // violation list must be exactly the one violation shown.
+        let planted = |defect: &str| -> Vec<Violation> {
+            let text = format!("{CLEAN_HARNESS}{defect}");
+            check(&[
+                ("lib.rs", "pub mod harness;\n"),
+                ("harness.rs", text.as_str()),
+            ])
+        };
+        let forbidden = |rule_check: &'static str, token: &'static str| {
+            vec![Violation::Forbidden {
+                check: rule_check,
+                file: "harness.rs",
+                token,
+                count: 1,
+            }]
+        };
+        let rows = [
+            (
+                1,
+                concat!(
+                    "use libc::",
+                    "ptrace;\n",
+                    "fn p(pid: i32) { unsafe { ptrace(8, pid, 0, 0) }; }\n"
+                ),
+                forbidden("ptrace", PTRACE[0]),
+            ),
+            (
+                2,
+                concat!(
+                    "use libc::",
+                    "kill;\n",
+                    "fn k(pid: i32) { unsafe { kill(pid, 9) }; }\n"
+                ),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                3,
+                concat!(
+                    "use libc::",
+                    "syscall;\n",
+                    "fn s(pid: i32) { unsafe { syscall(libc::SYS_kill, pid, 9) }; }\n"
+                ),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                4,
+                concat!(
+                    "use libc::",
+                    "tgkill as t;\n",
+                    "fn t2(pid: i32) { unsafe { t(pid, pid, 9) }; }\n"
+                ),
+                forbidden("kill", KILL[7]),
+            ),
+            (
+                5,
+                concat!("use libc::", "{ptrace as p};\n"),
+                forbidden("import", IMPORT[0]),
+            ),
+            (
+                6,
+                concat!(
+                    "use libc::",
+                    "*;\n",
+                    "fn k(pid: i32) { unsafe { kill(pid, 9) }; }\n"
+                ),
+                forbidden("import", IMPORT[1]),
+            ),
+            (
+                7,
+                concat!(
+                    "use libc ",
+                    "as c;\n",
+                    "fn k(pid: i32) { unsafe { c::kill(pid, 9) }; }\n"
+                ),
+                forbidden("import", IMPORT[2]),
+            ),
+            (
+                8,
+                concat!("#[pa", "th=\"elsewhere\"] mod y {}\n"),
+                forbidden("include", INCLUDE[0]),
+            ),
+            (
+                9,
+                concat!("include", "!(\"elsewhere.rs\");\n"),
+                forbidden("include", INCLUDE[2]),
+            ),
+            (
+                10,
+                concat!(
+                    "use core::include ",
+                    "as inc;\n",
+                    "fn i() { inc!(\"elsewhere.rs\"); }\n"
+                ),
+                forbidden("include", INCLUDE[3]),
+            ),
+            (
+                11,
+                concat!(
+                    "unsafe ext",
+                    "ern \"sysv64\" {\n",
+                    "    fn ptrace(r: i32, p: i32, a: usize, d: usize) -> i64;\n",
+                    "}\n"
+                ),
+                forbidden("extern", EXTERN[0]),
+            ),
+            (
+                12,
+                concat!("#[link_", "name = \"kill\"]\n"),
+                forbidden("extern", EXTERN[1]),
+            ),
+            (
+                13,
+                concat!(
+                    "fn s() { unsafe { core::arch::as",
+                    "m!(\"syscall\", in(\"rax\") 62, options(nostack)) }; }\n"
+                ),
+                forbidden("asm", ASM[0]),
+            ),
+            (
+                14,
+                concat!(
+                    "use core::arch::asm ",
+                    "as a;\n",
+                    "fn s() { unsafe { a!(\"syscall\", in(\"rax\") 62) }; }\n"
+                ),
+                forbidden("asm", ASM[1]),
+            ),
+            (
+                15,
+                concat!(
+                    "macro_",
+                    "rules! m {\n",
+                    "    ($a:ident, $b:ident) => {\n",
+                    "        $a::$b(8, 0, 0, 0)\n",
+                    "    };\n",
+                    "}\n"
+                ),
+                forbidden("macro", MACRO[0]),
+            ),
+            (
+                16,
+                concat!(
+                    "fn d() { unsafe { libc::dl",
+                    "sym(libc::RTLD_DEFAULT, c\"syscall\".as_ptr()) }; }\n"
+                ),
+                forbidden("dynamic", DYNAMIC[0]),
+            ),
+            (
+                17,
+                concat!(
+                    "fn d() { unsafe { libc::dl",
+                    "vsym(libc::RTLD_DEFAULT, c\"syscall\".as_ptr(), ",
+                    "c\"GLIBC_2.2.5\".as_ptr()) }; }\n"
+                ),
+                forbidden("dynamic", DYNAMIC[1]),
+            ),
+            (
+                18,
+                concat!(
+                    "fn d() { unsafe { libc::dl",
+                    "open(core::ptr::null(), libc::RTLD_NOW) }; }\n"
+                ),
+                forbidden("dynamic", DYNAMIC[2]),
+            ),
+            (
+                24,
+                concat!("#[cfg_attr(all(), pa", "th = \"elsewhere\")] mod y {}\n"),
+                forbidden("include", INCLUDE[1]),
+            ),
+            (
+                25,
+                concat!(
+                    "fn q(pid: i32, v: libc::sigval) { unsafe { libc::sig",
+                    "queue(pid, libc::SIGKILL, v) }; }\n"
+                ),
+                forbidden("kill", KILL[8]),
+            ),
+            (
+                26,
+                concat!(
+                    "fn w() { let mut st = 0; unsafe { libc::wa",
+                    "it(&mut st) }; }\n"
+                ),
+                forbidden("wait-path", WAIT_PATH[0]),
+            ),
+            (
+                28,
+                concat!(
+                    "use libc::",
+                    "wait;\n",
+                    "fn w() { let mut st = 0; unsafe { wait(&mut st) }; }\n"
+                ),
+                forbidden("wait-path", WAIT_PATH[0]),
+            ),
+            (
+                29,
+                concat!(
+                    "fn s(pid: i32) { unsafe { libc::r#",
+                    "syscall(62, pid, 9) }; }\n"
+                ),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                30,
+                concat!(
+                    "use libc::r#",
+                    "kill as k;\n",
+                    "fn k2(pid: i32) { unsafe { k(pid, 9) }; }\n"
+                ),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                31,
+                concat!(
+                    "fn k3(pid: i32) { unsafe { libc::/* a comment */",
+                    "kill(pid, 9) }; }\n"
+                ),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                32,
+                concat!(
+                    "fn k4(pid: i32) { let s = \"/*\"; unsafe { libc::",
+                    "kill(pid, 9) }; }\n"
+                ),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                33,
+                concat!(
+                    "#[cfg_attr(\n",
+                    "    all(target_os = \"linux\", feature = \"a-long-feature-name\"),\n",
+                    "    pa",
+                    "th = \"elsewhere.rs\"\n",
+                    ")]\n",
+                    "mod y {}\n"
+                ),
+                forbidden("include", INCLUDE[4]),
+            ),
+        ];
+        for (row, defect, expected) in rows {
+            assert_eq!(
+                planted(defect),
+                expected,
+                "ASSERT[#2:planted] row {row}: the defect {defect:?} must be its one violation"
+            );
+        }
+        // A raw identifier that names nothing listed is not a violation.
+        assert_eq!(
+            planted("fn t() -> i32 {\n    let r#type = 1;\n    r#type\n}\n"),
+            Vec::<Violation>::new(),
+            "ASSERT[#2:planted] an unrelated raw identifier must give no violation"
+        );
+        // A plain binding named `path` is not a textual include.
+        assert_eq!(
+            planted("fn p() -> i32 {\n    let path = 1;\n    path\n}\n"),
+            Vec::<Violation>::new(),
+            "ASSERT[#2:planted] a binding named path must not read as a textual include"
+        );
+        // Row 27: a raw-identifier module declared in lib.rs, with no
+        // such file scanned, is a module-set violation.
+        let raw_module = [
+            ("lib.rs", concat!("pub mod harness;\n", "mod r#", "evil;\n")),
+            ("harness.rs", CLEAN_HARNESS),
+        ];
+        assert_eq!(
+            check(&raw_module),
+            vec![Violation::ModuleSet {
+                not_scanned: vec!["evil.rs".to_string()],
+                not_declared: Vec::new(),
+            }],
+            "ASSERT[#2:planted] row 27: a raw-identifier module outside the scan must be reported"
+        );
+
+        // Rows 19-23: a synthetic exec.rs made of exactly the six pinned
+        // texts passes (syscall 1, extern 3, asm 3, each text once), and
+        // each row makes ONE change to it.
+        let exec_clean = [
+            EXEC_ASM_BRIDGE,
+            EXEC_EXTERN_BRIDGE,
+            EXEC_ASM_PMU_IOCTL,
+            EXEC_EXTERN_SIGJMP,
+            EXEC_ASM_CLD,
+            EXEC_SYSCALL_CET,
+        ]
+        .concat();
+        let exec_set = |text: &str| -> Vec<Violation> {
+            check(&[("lib.rs", "pub mod exec;\n"), ("exec.rs", text)])
+        };
+        assert_eq!(
+            exec_set(&exec_clean),
+            Vec::<Violation>::new(),
+            "ASSERT[#2:planted] row 19: the synthetic exec.rs of the six pinned texts must pass"
+        );
+        // Row 19: one more link name, outside every pinned text.
+        let one_more_link = format!("{exec_clean}{}", concat!("#[link_", "name = \"x\"]\n"));
+        assert_eq!(
+            exec_set(&one_more_link),
+            vec![Violation::Pinned {
+                check: "extern",
+                file: "exec.rs",
+                count: EXEC_EXTERN + 1,
+                pinned: EXEC_EXTERN,
+            }],
+            "ASSERT[#2:planted] row 19: a fourth foreign-block token in exec.rs must break its pin"
+        );
+        // Row 20: one more inline assembly, outside every pinned text.
+        let one_more_asm = format!(
+            "{exec_clean}{}",
+            concat!("core::arch::as", "m!(\"nop\");\n")
+        );
+        assert_eq!(
+            exec_set(&one_more_asm),
+            vec![Violation::Pinned {
+                check: "asm",
+                file: "exec.rs",
+                count: EXEC_ASM + 1,
+                pinned: EXEC_ASM,
+            }],
+            "ASSERT[#2:planted] row 20: a fourth assembly token in exec.rs must break its pin"
+        );
+        // Row 21: the PMU ioctl's RAX number edited in place; no count
+        // moves.
+        let rax_edited = exec_clean.replace("libc::SYS_ioctl", "libc::SYS_kill");
+        assert_eq!(
+            exec_set(&rax_edited),
+            vec![Violation::PinnedText {
+                check: "asm",
+                file: "exec.rs",
+                text: EXEC_ASM_PMU_IOCTL,
+                count: 0,
+            }],
+            "ASSERT[#2:planted] row 21: an in-place edit of the PMU ioctl must break its text pin"
+        );
+        // Row 22: a declaration added inside the sigjmp block; no count
+        // moves.
+        let block_edited = exec_clean.replace(
+            "-> !;\n",
+            concat!("-> !;\n", "    fn kill(pid: i32, sig: i32) -> i32;\n"),
+        );
+        assert_eq!(
+            exec_set(&block_edited),
+            vec![Violation::PinnedText {
+                check: "extern",
+                file: "exec.rs",
+                text: EXEC_EXTERN_SIGJMP,
+                count: 0,
+            }],
+            "ASSERT[#2:planted] row 22: a declaration added to the sigjmp block must break its \
+             text pin"
+        );
+        // Row 23: the call by number's number edited in place; no count
+        // moves.
+        let number_edited = exec_clean.replace("libc::SYS_arch_prctl", "libc::SYS_kill");
+        assert_eq!(
+            exec_set(&number_edited),
+            vec![Violation::PinnedText {
+                check: "syscall",
+                file: "exec.rs",
+                text: EXEC_SYSCALL_CET,
+                count: 0,
+            }],
+            "ASSERT[#2:planted] row 23: an in-place edit of the call by number must break its \
+             text pin"
+        );
+
         // The crate itself: no violation at all.
         let found = check(MODULES);
         assert!(
@@ -875,6 +1747,251 @@ mod tests {
                 .map(Violation::message)
                 .collect::<Vec<_>>()
                 .join("\n")
+        );
+    }
+
+    /// #2l: in Rust's lexical context a stray `/*` inside a string, a
+    /// line comment or a raw string is text and opens no comment, and a
+    /// quote inside a character literal (plain or escaped) opens no
+    /// string, so a raw or comment-split spelling after one is still
+    /// caught, alone (rows 34 to 38) or against a pin (row 39: a ninth
+    /// split wait call in o1.rs, ahead of the eight plain ones). A listed
+    /// token inside a block comment still counts, by the written text
+    /// (row 40). Every row is checked, and the failing rows are named
+    /// together.
+    #[test]
+    fn a_stray_comment_opener_in_a_literal_hides_no_token() {
+        let planted = |defect: &str| -> Vec<Violation> {
+            let text = format!("{CLEAN_HARNESS}{defect}");
+            check(&[
+                ("lib.rs", "pub mod harness;\n"),
+                ("harness.rs", text.as_str()),
+            ])
+        };
+        let forbidden = |rule_check: &'static str, token: &'static str| {
+            vec![Violation::Forbidden {
+                check: rule_check,
+                file: "harness.rs",
+                token,
+                count: 1,
+            }]
+        };
+        let mut o1_text = String::new();
+        for (tokens, count) in [
+            (KILL, O1_KILL),
+            (WAIT, O1_WAIT),
+            (WAIT_PATH, O1_WAIT_PATH),
+            (PTRACE, O1_PTRACE),
+            (CHILD_WAIT, O1_CHILD_WAIT),
+        ] {
+            for _ in 0..count {
+                o1_text.push_str(tokens[0]);
+                o1_text.push('\n');
+            }
+        }
+        let o1_hidden = format!(
+            "{}{o1_text}",
+            concat!(
+                "fn z() { let s = \"/*\"; unsafe { libc::/**/wa",
+                "it/**/pid(0, core::ptr::null_mut(), 0) }; }\n"
+            )
+        );
+        let rows = [
+            (
+                34,
+                planted(concat!(
+                    "fn s4(pid: i32) { let marker = \"/*\"; unsafe { libc::r#",
+                    "syscall(62, pid, 9) }; }\n"
+                )),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                35,
+                planted(concat!(
+                    "// a /* in a note\n",
+                    "fn s5(pid: i32) { unsafe { libc::r#",
+                    "syscall(62, pid, 9) }; }\n"
+                )),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                36,
+                planted(concat!(
+                    "fn k6(pid: i32) { let q = '\"'; unsafe { libc::r#",
+                    "kill(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                37,
+                planted(concat!(
+                    "fn s7(pid: i32) { let s = r#\"a \" /* b\"#; unsafe { libc::r#",
+                    "syscall(62, pid, 9) }; }\n"
+                )),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                38,
+                planted(concat!(
+                    "fn k8(pid: i32) { let q = '\\\"'; unsafe { libc::r#",
+                    "kill(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                39,
+                check(&[("lib.rs", "pub mod o1;\n"), ("o1.rs", o1_hidden.as_str())]),
+                vec![
+                    Violation::Pinned {
+                        check: "wait",
+                        file: "o1.rs",
+                        count: O1_WAIT + 1,
+                        pinned: O1_WAIT,
+                    },
+                    Violation::Pinned {
+                        check: "wait-path",
+                        file: "o1.rs",
+                        count: O1_WAIT_PATH + 1,
+                        pinned: O1_WAIT_PATH,
+                    },
+                ],
+            ),
+            (
+                40,
+                planted(concat!(
+                    "fn k0(pid: i32) -> i32 { /* libc::",
+                    "kill(pid, 9) */ pid }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+        ];
+        let failing: Vec<i32> = rows
+            .iter()
+            .filter(|(_, found, expected)| found != expected)
+            .map(|&(row, _, _)| row)
+            .collect();
+        assert!(
+            failing.is_empty(),
+            "ASSERT[#2l:rows] failing rows: {failing:?}; each row must give exactly its violations"
+        );
+    }
+
+    /// #2t: a path is one path across the trivia between its segments.
+    /// A direct call and a renamed import, each split around its `::` by
+    /// spaces, a block comment, a line comment and newline, or a raw
+    /// identifier, is still the listed path (rows 41 to 47). The clean
+    /// controls (rows 48 to 50) show the join fuses nothing else: two
+    /// identifiers apart stay apart, and an allowed path across the same
+    /// trivia is no violation. Every row is checked, and the failing
+    /// rows are named together.
+    #[test]
+    fn a_path_split_by_trivia_is_still_one_path() {
+        let planted = |defect: &str| -> Vec<Violation> {
+            let text = format!("{CLEAN_HARNESS}{defect}");
+            check(&[
+                ("lib.rs", "pub mod harness;\n"),
+                ("harness.rs", text.as_str()),
+            ])
+        };
+        let forbidden = |rule_check: &'static str, token: &'static str| {
+            vec![Violation::Forbidden {
+                check: rule_check,
+                file: "harness.rs",
+                token,
+                count: 1,
+            }]
+        };
+        let clean = Vec::<Violation>::new;
+        let rows = [
+            (
+                41,
+                planted(concat!(
+                    "fn s1(pid: i32) { unsafe { libc:: /* note */ r#",
+                    "syscall(62, pid, 9) }; }\n"
+                )),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                42,
+                planted(concat!(
+                    "fn k2(pid: i32) { unsafe { libc /* note */ :: ki",
+                    "ll(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                43,
+                planted(concat!(
+                    "fn s3(pid: i32) {\n",
+                    "    unsafe {\n",
+                    "        libc:: // note\n",
+                    "        sys",
+                    "call(62, pid, 9)\n",
+                    "    };\n",
+                    "}\n"
+                )),
+                forbidden("syscall", SYSCALL[0]),
+            ),
+            (
+                44,
+                planted(concat!(
+                    "fn k4(pid: i32) { unsafe { libc :: r#",
+                    "kill(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                45,
+                planted(concat!(
+                    "use libc:: /* note */ r#",
+                    "kill as k;\n",
+                    "fn k5(pid: i32) { unsafe { k(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                46,
+                planted(concat!(
+                    "use libc:: // note\n",
+                    "    ki",
+                    "ll as k;\n",
+                    "fn k6(pid: i32) { unsafe { k(pid, 9) }; }\n"
+                )),
+                forbidden("kill", KILL[2]),
+            ),
+            (
+                47,
+                planted(concat!(
+                    "use libc:: /* note */ {",
+                    "kill};\n",
+                    "fn k7(pid: i32) { unsafe { kill(pid, 9) }; }\n"
+                )),
+                forbidden("import", IMPORT[0]),
+            ),
+            (
+                48,
+                planted("fn c1(libc: u32, kill: u32) -> u32 {\n    libc + kill\n}\n"),
+                clean(),
+            ),
+            (
+                49,
+                planted("fn c2() -> u32 {\n    std :: process :: /* note */ id()\n}\n"),
+                clean(),
+            ),
+            (
+                50,
+                planted("fn c3() -> i32 {\n    unsafe { libc :: /* note */ getpid() }\n}\n"),
+                clean(),
+            ),
+        ];
+        let failing: Vec<i32> = rows
+            .iter()
+            .filter(|(_, found, expected)| found != expected)
+            .map(|&(row, _, _)| row)
+            .collect();
+        assert!(
+            failing.is_empty(),
+            "ASSERT[#2t:rows] failing rows: {failing:?}; each row must give exactly its violations"
         );
     }
 }

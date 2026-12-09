@@ -445,6 +445,33 @@ impl ScriptedTracee {
         self.failures.borrow_mut().push((request, n, errno));
     }
 
+    /// A fake that refuses every request but `pid` with `errno`, each
+    /// still logged by name: the first 64 calls of every request are
+    /// scripted to fail, far more than any case makes.
+    pub(crate) fn refusing(errno: i32) -> ScriptedTracee {
+        let t = ScriptedTracee::new(i32::MAX);
+        for request in [
+            "get_regs",
+            "set_regs",
+            "read_mem",
+            "write_mem",
+            "write_code",
+            "get_siginfo",
+            "set_siginfo",
+            "get_debugreg",
+            "set_debugreg",
+            "cont",
+            "cont_syscall",
+            "single_step",
+            "wait_stop",
+        ] {
+            for n in 1..=64 {
+                t.fail(request, n, errno);
+            }
+        }
+        t
+    }
+
     /// The number of logged requests named `request`.
     pub(crate) fn count(&self, request: &str) -> usize {
         self.requests

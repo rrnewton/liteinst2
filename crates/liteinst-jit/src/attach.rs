@@ -4,8 +4,8 @@
 //! and whose arena the caller placed: no remote child, no mailbox, no
 //! setup report and no signal-action dump. The caller (the test
 //! harness) spawns the host, which stops itself under ptrace, then
-//! places the arena with [`inject_syscall`] (one `mmap`, then one
-//! `mprotect` of the code part to RX) and builds an
+//! places the arena with `crate::inject::place_arena` (one `mmap`,
+//! then one `mprotect` of the code part to RX) and builds an
 //! [`AttachedExecutable`]. That queries the host's 64 signal actions
 //! through [`inject_syscall`] and wraps a `RemoteExecutable` built
 //! over the attached tracee, so the stretch engine is the remote
@@ -15,9 +15,18 @@
 //! [`AttachTracee`]), not generic over any [`Tracee`]; a later change, with other
 //! tracees, would revisit that. It never kills, reaps or detaches the
 //! host: the caller owns its lifetime.
+//!
+//! The patch site and the syscall errno decoding live in
+//! `crate::inject` and are re-exported here, beside the crate's
+//! `ArenaPlacement`. [`inject_syscall`] stays here as a test-seams
+//! adapter with its earlier signature, over
+//! `crate::inject::inject_syscall`, and [`attach_refusal`] gives its
+//! rule for an injection's error.
 
 pub use crate::ArenaPlacement;
 use crate::exec::{BudgetStop, Outcome, RunError};
+use crate::inject::InjectError;
+pub use crate::inject::{PatchSite, syscall_errno};
 use crate::o1::ChildInfo;
 use crate::refuse::Refuse;
 use crate::remote::{GuestAction, RemoteChildInfo, RemoteExecutable, SignalRegistry};
@@ -25,124 +34,39 @@ use crate::state::{GuestState, JitData};
 use crate::tracee::{AttachTracee, Errno, Tracee};
 use crate::types::{CountProfile, RegionFacts};
 
-/// `syscall; int3`: the injected instruction pair.
-const SYSCALL_INT3: [u8; 3] = [0x0f, 0x05, 0xcc];
-
-/// The host's injection site: its stop RIP, the 3 original bytes
-/// there, and the full register set at the stop. Every
-/// [`inject_syscall`] starts from these saved registers and restores
-/// both the bytes and the registers.
-#[derive(Clone, Copy)]
-pub struct PatchSite {
-    pub rip: u64,
-    pub orig: [u8; 3],
-    pub regs: libc::user_regs_struct,
-}
-
-impl PatchSite {
-    /// Capture the site at the host's current stop: its registers,
-    /// then the 3 bytes at its RIP.
-    pub fn capture<T: Tracee>(tracee: &T) -> Result<PatchSite, Refuse> {
-        let regs = tracee
-            .get_regs()
-            .map_err(seam("attach: PTRACE_GETREGS at the patch site"))?;
-        let mut orig = [0u8; 3];
-        tracee
-            .read_mem(regs.rip, &mut orig)
-            .map_err(seam("attach: read the patch site bytes"))?;
-        Ok(PatchSite {
-            rip: regs.rip,
-            orig,
-            regs,
-        })
-    }
-}
-
 fn seam(operation: &'static str) -> impl FnOnce(Errno) -> Refuse {
     move |Errno(errno)| Refuse::RemoteSubstrate { operation, errno }
 }
 
-/// The errno an injected syscall returned, if its RAX is -1..=-4095.
-pub fn syscall_errno(rax: u64) -> Option<i32> {
-    let v = rax as i64;
-    (-4095..=-1).contains(&v).then(|| (-v) as i32)
-}
-
-/// The ONE route for every syscall the attach path injects. Each call
-/// is self-contained:
-/// - registers start from the SAVED set; RAX = `nr`, RDI, RSI, RDX,
-///   R10, R8 and R9 = `args`, RIP = the site, and `orig_rax` = -1
-///   (a signal-delivery stop, no syscall in progress);
-/// - `syscall; int3` is written at the site through the tracee's
-///   `write_code` (by default a FOLL_FORCE `/proc/<pid>/mem` write,
-///   which can write the RX site; `process_vm_writev` cannot);
-/// - the host resumes with signal 0 (its stop is a SIGTRAP delivery
-///   stop, which must not be delivered);
-/// - the expected stop is SIGTRAP with RIP = site + 3; anything else
-///   refuses by name (the caller then kills the host);
-/// - RAX at that stop is the result, returned raw: the caller decodes
-///   -errno ([`syscall_errno`]) and checks the call's own success
-///   value;
-/// - the 3 saved bytes are written back (through `write_code`) and
-///   read back, a mismatch refuses by name, and then the saved
-///   registers are restored.
+/// The attach path's injection: `crate::inject::inject_syscall`, with
+/// the earlier `Result<u64, Refuse>` signature. `Ok(rax)` passes
+/// through unchanged; a refusal becomes [`attach_refusal`]'s. Test
+/// seams only, like this whole module.
 pub fn inject_syscall<T: Tracee>(
     tracee: &T,
     site: &PatchSite,
     nr: u64,
     args: [u64; 6],
 ) -> Result<u64, Refuse> {
-    let mut regs = site.regs;
-    regs.rax = nr;
-    regs.rdi = args[0];
-    regs.rsi = args[1];
-    regs.rdx = args[2];
-    regs.r10 = args[3];
-    regs.r8 = args[4];
-    regs.r9 = args[5];
-    regs.rip = site.rip;
-    regs.orig_rax = u64::MAX;
-    tracee
-        .write_code(site.rip, &SYSCALL_INT3)
-        .map_err(seam("attach inject: write syscall; int3"))?;
-    tracee
-        .set_regs(&regs)
-        .map_err(seam("attach inject: PTRACE_SETREGS"))?;
-    tracee.cont(0).map_err(seam("attach inject: PTRACE_CONT"))?;
-    let status = tracee.wait_stop().map_err(seam("attach inject: waitpid"))?;
-    if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
-        return Err(Refuse::RemoteSubstrate {
-            operation: "attach inject: the stop after the syscall is not SIGTRAP",
+    crate::inject::inject_syscall(tracee, site, nr, args).map_err(attach_refusal)
+}
+
+/// The attach path's refusal for an injection's error (the
+/// integration tests' arena placement uses it too):
+/// - a refusal that left the site restored returns its own refusal;
+/// - a refusal that did NOT leave the site restored returns
+///   `Refuse::RemoteSubstrate` "attach inject: the site bytes were not
+///   restored", whatever its own refusal was, so the unrestored state
+///   is never hidden behind another name.
+pub fn attach_refusal(e: InjectError) -> Refuse {
+    if e.restored {
+        e.refusal
+    } else {
+        Refuse::RemoteSubstrate {
+            operation: "attach inject: the site bytes were not restored",
             errno: 0,
-        });
+        }
     }
-    let after = tracee
-        .get_regs()
-        .map_err(seam("attach inject: PTRACE_GETREGS after the syscall"))?;
-    if after.rip != site.rip + SYSCALL_INT3.len() as u64 {
-        return Err(Refuse::RemoteSubstrate {
-            operation: "attach inject: the stop RIP is not the site + 3",
-            errno: 0,
-        });
-    }
-    let result = after.rax;
-    tracee
-        .write_code(site.rip, &site.orig)
-        .map_err(seam("attach inject: restore the site bytes"))?;
-    let mut back = [0u8; 3];
-    tracee
-        .read_mem(site.rip, &mut back)
-        .map_err(seam("attach inject: read back the site bytes"))?;
-    if back != site.orig {
-        return Err(Refuse::RemoteSubstrate {
-            operation: "attach inject: the restored site bytes differ",
-            errno: 0,
-        });
-    }
-    tracee
-        .set_regs(&site.regs)
-        .map_err(seam("attach inject: restore the saved registers"))?;
-    Ok(result)
 }
 
 /// A budgeted (or plain) direct-block executable over an attached
@@ -298,21 +222,21 @@ impl AttachedExecutable {
 mod tests {
     //! Refusing cases for the attach driver's own guards: each
     //! `ArenaPlacement::check` refusal by its exact name and the exact
-    //! layout accepted, `syscall_errno` at its boundaries, and the two
-    //! refusals `AttachedExecutable::new` makes before any ptrace
-    //! request. No host is spawned or traced.
+    //! layout accepted, the two refusals `AttachedExecutable::new` makes
+    //! before any ptrace request, and the injection adapter's two arms
+    //! (#5c). No host is spawned or traced. (The `syscall_errno` cases
+    //! moved to `inject::tests` with their code.)
 
     use super::*;
 
     use crate::exec::CODE_CAP;
-    use crate::tracee::PtraceTracee;
+    use crate::tracee::{PtraceTracee, ScriptedTracee};
     use crate::types::Generation;
 
     /// A pid no process can have (Linux caps pid_max at 2^22). If a
     /// guard in `AttachedExecutable::new` is removed, the call reaches
-    /// `inject_syscall`, whose first act, opening
-    /// `/proc/2147483647/mem`, fails with ENOENT and touches no
-    /// process.
+    /// the injection, which refuses before any request of the tracee:
+    /// the zeroed site's `orig_rax` is not -1. No process is touched.
     const NO_PID: i32 = i32::MAX;
 
     const CODE: u64 = 0x7000_0000_0000;
@@ -357,32 +281,6 @@ mod tests {
     #[test]
     fn check_refuses_short_data() {
         assert_eq!(placement(CODE_CAP, DATA, JD - 1).check(), Err(SHORT_DATA));
-    }
-
-    #[test]
-    fn errno_zero_is_success() {
-        assert_eq!(syscall_errno(0), None);
-    }
-
-    #[test]
-    fn errno_minus_one_is_eperm() {
-        assert_eq!(syscall_errno(-1_i64 as u64), Some(1));
-    }
-
-    #[test]
-    fn errno_minus_4095_is_the_last_errno() {
-        assert_eq!(syscall_errno(-4095_i64 as u64), Some(4095));
-    }
-
-    #[test]
-    fn errno_minus_4096_is_not_an_errno() {
-        assert_eq!(syscall_errno(-4096_i64 as u64), None);
-    }
-
-    #[test]
-    fn errno_large_pointer_is_not_an_errno() {
-        assert_eq!(syscall_errno(0x7fff_ffff_f000), None);
-        assert_eq!(syscall_errno(0x7f12_3456_7000), None);
     }
 
     fn site() -> PatchSite {
@@ -431,5 +329,35 @@ mod tests {
         };
         let exact = placement(CODE_CAP, DATA, JD);
         assert_eq!(new_with(exact, 0x0020_0000), Some(mismatch));
+    }
+
+    /// #5c: the adapter never hides an unrestored site. On #4's script
+    /// (a tracee that refuses every request, so the patch write and the
+    /// restore write both fail) it returns its own named refusal. On a
+    /// refusal that left the site restored (a number outside the closed
+    /// set) it returns that refusal itself.
+    #[test]
+    fn adapter_refuses_by_name_when_the_site_is_not_restored() {
+        let mut regs = site().regs;
+        regs.orig_rax = u64::MAX;
+        let signal_stop = PatchSite { regs, ..site() };
+        let tracee = ScriptedTracee::refusing(libc::ENOSYS);
+        assert_eq!(
+            inject_syscall(&tracee, &signal_stop, libc::SYS_mmap as u64, [0; 6]),
+            Err(Refuse::RemoteSubstrate {
+                operation: "attach inject: the site bytes were not restored",
+                errno: 0,
+            }),
+            "ASSERT[#5c:unrestored] an unrestored site must give the adapter's own refusal"
+        );
+        let tracee = ScriptedTracee::refusing(libc::ENOSYS);
+        assert_eq!(
+            inject_syscall(&tracee, &signal_stop, libc::SYS_kill as u64, [0; 6]),
+            Err(Refuse::RemoteSubstrate {
+                operation: "inject: syscall number outside the closed set",
+                errno: 0,
+            }),
+            "ASSERT[#5c:restored] a restored refusal must pass through unchanged"
+        );
     }
 }
