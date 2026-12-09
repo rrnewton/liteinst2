@@ -1114,12 +1114,15 @@ fn run_o1_impl(
     } else {
         32
     };
+    // A failed window read leaves a zero buffer that could compare equal
+    // to the engine's, so each result is kept and checked by name after
+    // the child is torn down (W1 K1').
     let mut dst_bytes = vec![0u8; dst_len];
-    let _ = read_mem(pid, info.dst, &mut dst_bytes);
+    let ok_dst = read_mem(pid, info.dst, &mut dst_bytes);
     let mut data_bytes = vec![0u8; 128];
-    let _ = read_mem(pid, info.data, &mut data_bytes);
+    let ok_data = read_mem(pid, info.data, &mut data_bytes);
     let mut stack_window = vec![0u8; 136];
-    let _ = read_mem(pid, info.stack_top - 128, &mut stack_window);
+    let ok_stack = read_mem(pid, info.stack_top - 128, &mut stack_window);
     ptrace(
         libc::PTRACE_KILL,
         pid,
@@ -1134,6 +1137,10 @@ fn run_o1_impl(
     let _ = out.read_to_end(&mut stdout_tail);
     // Already reaped via waitpid above; releases the std handle.
     let _ = child.wait();
+    assert!(
+        ok_dst && ok_data && ok_stack,
+        "O1: read the dst/data/stack window: dst={ok_dst} data={ok_data} stack={ok_stack}"
+    );
     OracleOutcome {
         base: info.base,
         stack_top: info.stack_top,

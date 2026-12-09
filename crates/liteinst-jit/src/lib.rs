@@ -37,11 +37,14 @@ pub mod handler;
 pub mod harness;
 pub mod indirect;
 pub mod o1;
+mod owned;
 pub mod pcmap;
 mod placement;
 pub mod recovery;
 pub mod refuse;
 pub mod remote;
+#[cfg(test)]
+mod source_guard;
 pub mod state;
 pub mod tracee;
 pub mod translate;

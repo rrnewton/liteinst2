@@ -13,6 +13,10 @@
 //! one pid: the requests the substrate made directly before this seam
 //! existed, unchanged. The O1 oracle (`o1`) does not use this seam,
 //! so that it stays independent of the code it checks.
+//!
+//! Code writes ([`Tracee::write_code`]) default to a FOLL_FORCE write
+//! through `/proc/<pid>/mem`. The kill and reap of a child the crate
+//! spawned are not part of the seam: they belong to `crate::owned`.
 
 /// The errno a failed request left, as the kernel reported it (0 if
 /// the call failed without setting one).
@@ -39,6 +43,8 @@ impl Errno {
 ///   `SIGTRAP | 0x80` (`PTRACE_O_TRACESYSGOOD`);
 /// - a memory request moves the whole buffer or fails, and callers
 ///   write only ranges the thread maps writable;
+/// - a code write ([`Tracee::write_code`]) may target a mapping the
+///   thread cannot write, and on failure may leave a prefix written;
 /// - a failed request returns the errno of the call that failed.
 pub trait Tracee {
     /// The thread's id, for what the seam does not carry: the
@@ -53,6 +59,31 @@ pub trait Tracee {
     fn read_mem(&self, addr: u64, buf: &mut [u8]) -> Result<(), Errno>;
     /// Write all of `buf` into the thread's memory at `addr`.
     fn write_mem(&self, addr: u64, buf: &[u8]) -> Result<(), Errno>;
+    /// Write all of `bytes` into the thread's code at `addr`, which may
+    /// lie in a mapping the thread cannot write (an r-x arena or a
+    /// patch site). The default is a FOLL_FORCE write by the tracer
+    /// through `/proc/<pid>/mem`, which `process_vm_writev` cannot do:
+    /// no tracee instruction runs and no protection changes. A short
+    /// write continues with the rest, an interrupted one is retried,
+    /// and a write of 0 bytes fails with `EIO`. On failure a prefix of
+    /// `bytes` may already be written.
+    fn write_code(&self, addr: u64, bytes: &[u8]) -> Result<(), Errno> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{}/mem", self.pid()))
+            .map_err(|e| Errno(e.raw_os_error().unwrap_or(0)))?;
+        let mut done = 0usize;
+        while done < bytes.len() {
+            match file.write_at(&bytes[done..], addr + done as u64) {
+                Ok(n) if n > 0 => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(_) => return Err(Errno(libc::EIO)),
+                Err(e) => return Err(Errno(e.raw_os_error().unwrap_or(0))),
+            }
+        }
+        Ok(())
+    }
     /// The stop's `siginfo` (`PTRACE_GETSIGINFO`).
     fn get_siginfo(&self) -> Result<libc::siginfo_t, Errno>;
     /// Replace the stop's `siginfo` (`PTRACE_SETSIGINFO`).
@@ -76,8 +107,13 @@ pub trait Tracee {
 /// The in-crate [`Tracee`]: raw `ptrace(2)` requests on a pid this
 /// thread traces, `process_vm_readv(2)`/`process_vm_writev(2)` for
 /// memory and `waitpid(2)` for stops.
+///
+/// The type is public only because it is the default tracee of
+/// `remote::RemoteExecutable` (so that code outside the crate can
+/// name that type with no parameter); it cannot be built outside
+/// this crate.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PtraceTracee {
+pub struct PtraceTracee {
     pid: i32,
 }
 
@@ -126,24 +162,6 @@ impl PtraceTracee {
             options as usize as *mut u8,
         )
     }
-
-    /// `PTRACE_KILL`, then reap; returns the reaped wait status. Both
-    /// calls' results are ignored, as a teardown cannot act on them.
-    /// Part of the in-crate child's lifecycle, not of the seam.
-    pub(crate) fn kill_reap(&self) -> i32 {
-        ptrace(
-            libc::PTRACE_KILL,
-            self.pid,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
-        let mut status: i32 = 0;
-        // SAFETY: reaping our own traced child.
-        unsafe {
-            libc::waitpid(self.pid, &mut status, 0);
-        }
-        status
-    }
 }
 
 /// The attach-mode driver's tracee (test seams only): a [`Tracee`] over an
@@ -184,6 +202,9 @@ impl Tracee for AttachTracee {
     }
     fn write_mem(&self, addr: u64, buf: &[u8]) -> Result<(), Errno> {
         self.0.write_mem(addr, buf)
+    }
+    fn write_code(&self, addr: u64, bytes: &[u8]) -> Result<(), Errno> {
+        self.0.write_code(addr, bytes)
     }
     fn get_siginfo(&self) -> Result<libc::siginfo_t, Errno> {
         self.0.get_siginfo()
@@ -358,8 +379,10 @@ impl Tracee for PtraceTracee {
     fn wait_stop(&self) -> Result<i32, Errno> {
         loop {
             let mut status: i32 = 0;
-            // SAFETY: waiting for our own traced child.
-            let w = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            // SAFETY: waiting for our own traced child. `__WALL`: any
+            // traced child, clone or not (hygiene; since Linux 4.7 the
+            // kernel assumes it for a traced child anyway).
+            let w = unsafe { libc::waitpid(self.pid, &mut status, libc::__WALL) };
             if w == self.pid {
                 return Ok(status);
             }
@@ -368,5 +391,218 @@ impl Tracee for PtraceTracee {
                 return Err(Errno(e.raw_os_error().unwrap_or(0)));
             }
         }
+    }
+}
+
+/// A scripted fake tracee for the W1 K1' unit tests. It
+/// records every request but `pid` by name, in order; keeps registers,
+/// the stop's `siginfo` and a sparse memory (unwritten bytes read as 0);
+/// returns its scripted wait results in order, each optionally moving
+/// the RIP and `orig_rax` as a real stop would; and fails the n-th call
+/// of a named request with a scripted errno. It makes no system call:
+/// `pid` returns the scripted pid, which a test sets to its own pid only
+/// where the code under test reads that pid's `/proc/<pid>/maps`.
+#[cfg(test)]
+pub(crate) struct ScriptedTracee {
+    pub(crate) pid: i32,
+    /// Every request but `pid`, by name, in order.
+    pub(crate) requests: std::cell::RefCell<Vec<&'static str>>,
+    /// The signal of each resume request (`cont`, `cont_syscall`,
+    /// `single_step`), in order.
+    pub(crate) resume_signals: std::cell::RefCell<Vec<i32>>,
+    /// `(request, n, errno)`: the n-th call (from 1) of `request` fails
+    /// with `errno` and changes nothing.
+    pub(crate) failures: std::cell::RefCell<Vec<(&'static str, usize, i32)>>,
+    pub(crate) regs: std::cell::Cell<libc::user_regs_struct>,
+    pub(crate) siginfo: std::cell::Cell<libc::siginfo_t>,
+    pub(crate) memory: std::cell::RefCell<std::collections::BTreeMap<u64, u8>>,
+    /// The wait results, in order: the raw status or an errno, and
+    /// optionally the `(rip, orig_rax)` the thread shows at that stop.
+    #[allow(clippy::type_complexity)]
+    pub(crate) waits:
+        std::cell::RefCell<std::collections::VecDeque<(Result<i32, i32>, Option<(u64, u64)>)>>,
+}
+
+#[cfg(test)]
+impl ScriptedTracee {
+    pub(crate) fn new(pid: i32) -> ScriptedTracee {
+        ScriptedTracee {
+            pid,
+            requests: Default::default(),
+            resume_signals: Default::default(),
+            failures: Default::default(),
+            // SAFETY: both are plain C structs for which all-zero bytes
+            // are a valid value.
+            regs: std::cell::Cell::new(unsafe { core::mem::zeroed() }),
+            siginfo: std::cell::Cell::new(unsafe { core::mem::zeroed() }),
+            memory: Default::default(),
+            waits: Default::default(),
+        }
+    }
+
+    /// Script the n-th call (from 1) of `request` to fail with `errno`.
+    pub(crate) fn fail(&self, request: &'static str, n: usize, errno: i32) {
+        self.failures.borrow_mut().push((request, n, errno));
+    }
+
+    /// The number of logged requests named `request`.
+    pub(crate) fn count(&self, request: &str) -> usize {
+        self.requests
+            .borrow()
+            .iter()
+            .filter(|r| **r == request)
+            .count()
+    }
+
+    /// Log `request`, then fail it if this call is scripted to fail.
+    fn enter(&self, request: &'static str) -> Result<(), Errno> {
+        self.requests.borrow_mut().push(request);
+        let n = self.count(request);
+        match self
+            .failures
+            .borrow()
+            .iter()
+            .find(|(r, at, _)| *r == request && *at == n)
+        {
+            Some(&(_, _, errno)) => Err(Errno(errno)),
+            None => Ok(()),
+        }
+    }
+
+    fn store(&self, addr: u64, bytes: &[u8]) {
+        let mut memory = self.memory.borrow_mut();
+        for (i, b) in bytes.iter().enumerate() {
+            memory.insert(addr + i as u64, *b);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Tracee for ScriptedTracee {
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+    fn get_regs(&self) -> Result<libc::user_regs_struct, Errno> {
+        self.enter("get_regs")?;
+        Ok(self.regs.get())
+    }
+    fn set_regs(&self, regs: &libc::user_regs_struct) -> Result<(), Errno> {
+        self.enter("set_regs")?;
+        self.regs.set(*regs);
+        Ok(())
+    }
+    fn read_mem(&self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        self.enter("read_mem")?;
+        let memory = self.memory.borrow();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = memory.get(&(addr + i as u64)).copied().unwrap_or(0);
+        }
+        Ok(())
+    }
+    fn write_mem(&self, addr: u64, buf: &[u8]) -> Result<(), Errno> {
+        self.enter("write_mem")?;
+        self.store(addr, buf);
+        Ok(())
+    }
+    fn write_code(&self, addr: u64, bytes: &[u8]) -> Result<(), Errno> {
+        self.enter("write_code")?;
+        self.store(addr, bytes);
+        Ok(())
+    }
+    fn get_siginfo(&self) -> Result<libc::siginfo_t, Errno> {
+        self.enter("get_siginfo")?;
+        Ok(self.siginfo.get())
+    }
+    fn set_siginfo(&self, info: &libc::siginfo_t) -> Result<(), Errno> {
+        self.enter("set_siginfo")?;
+        self.siginfo.set(*info);
+        Ok(())
+    }
+    fn get_debugreg(&self, _n: usize) -> Result<u64, Errno> {
+        self.enter("get_debugreg")?;
+        Ok(0)
+    }
+    fn set_debugreg(&self, _n: usize, _value: u64) -> Result<(), Errno> {
+        self.enter("set_debugreg")?;
+        Ok(())
+    }
+    fn cont(&self, sig: i32) -> Result<(), Errno> {
+        self.enter("cont")?;
+        self.resume_signals.borrow_mut().push(sig);
+        Ok(())
+    }
+    fn cont_syscall(&self, sig: i32) -> Result<(), Errno> {
+        self.enter("cont_syscall")?;
+        self.resume_signals.borrow_mut().push(sig);
+        Ok(())
+    }
+    fn single_step(&self, sig: i32) -> Result<(), Errno> {
+        self.enter("single_step")?;
+        self.resume_signals.borrow_mut().push(sig);
+        Ok(())
+    }
+    fn wait_stop(&self) -> Result<i32, Errno> {
+        self.enter("wait_stop")?;
+        // An unscripted wait is a test bug: ENOSYS makes it visible.
+        let (result, at) = self
+            .waits
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((Err(libc::ENOSYS), None));
+        if let Some((rip, orig_rax)) = at {
+            let mut regs = self.regs.get();
+            regs.rip = rip;
+            regs.orig_rax = orig_rax;
+            self.regs.set(regs);
+        }
+        result.map_err(Errno)
+    }
+}
+
+/// A borrowed tracee is a tracee (tests only): an engine over `&T` lets a
+/// test inspect the fake's request log after the engine is dropped.
+#[cfg(test)]
+impl<T: Tracee + ?Sized> Tracee for &T {
+    fn pid(&self) -> i32 {
+        (**self).pid()
+    }
+    fn get_regs(&self) -> Result<libc::user_regs_struct, Errno> {
+        (**self).get_regs()
+    }
+    fn set_regs(&self, regs: &libc::user_regs_struct) -> Result<(), Errno> {
+        (**self).set_regs(regs)
+    }
+    fn read_mem(&self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        (**self).read_mem(addr, buf)
+    }
+    fn write_mem(&self, addr: u64, buf: &[u8]) -> Result<(), Errno> {
+        (**self).write_mem(addr, buf)
+    }
+    fn write_code(&self, addr: u64, bytes: &[u8]) -> Result<(), Errno> {
+        (**self).write_code(addr, bytes)
+    }
+    fn get_siginfo(&self) -> Result<libc::siginfo_t, Errno> {
+        (**self).get_siginfo()
+    }
+    fn set_siginfo(&self, info: &libc::siginfo_t) -> Result<(), Errno> {
+        (**self).set_siginfo(info)
+    }
+    fn get_debugreg(&self, n: usize) -> Result<u64, Errno> {
+        (**self).get_debugreg(n)
+    }
+    fn set_debugreg(&self, n: usize, value: u64) -> Result<(), Errno> {
+        (**self).set_debugreg(n, value)
+    }
+    fn cont(&self, sig: i32) -> Result<(), Errno> {
+        (**self).cont(sig)
+    }
+    fn cont_syscall(&self, sig: i32) -> Result<(), Errno> {
+        (**self).cont_syscall(sig)
+    }
+    fn single_step(&self, sig: i32) -> Result<(), Errno> {
+        (**self).single_step(sig)
+    }
+    fn wait_stop(&self) -> Result<i32, Errno> {
+        (**self).wait_stop()
     }
 }

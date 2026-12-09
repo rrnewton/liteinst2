@@ -68,28 +68,14 @@ pub fn syscall_errno(rax: u64) -> Option<i32> {
     (-4095..=-1).contains(&v).then(|| (-v) as i32)
 }
 
-/// A FOLL_FORCE write of all of `bytes` into the host at `addr`
-/// through `/proc/<pid>/mem` (it can write an RX mapping, which
-/// `process_vm_writev` cannot). A short write is a failure.
-fn proc_mem_write(pid: i32, addr: u64, bytes: &[u8]) -> Result<(), i32> {
-    use std::os::unix::fs::FileExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(format!("/proc/{pid}/mem"))
-        .map_err(|e| e.raw_os_error().unwrap_or(0))?;
-    match file.write_at(bytes, addr) {
-        Ok(n) if n == bytes.len() => Ok(()),
-        Ok(_) => Err(libc::EIO),
-        Err(e) => Err(e.raw_os_error().unwrap_or(0)),
-    }
-}
-
 /// The ONE route for every syscall the attach path injects. Each call
 /// is self-contained:
 /// - registers start from the SAVED set; RAX = `nr`, RDI, RSI, RDX,
 ///   R10, R8 and R9 = `args`, RIP = the site, and `orig_rax` = -1
 ///   (a signal-delivery stop, no syscall in progress);
-/// - `syscall; int3` is written at the site through `/proc/<pid>/mem`;
+/// - `syscall; int3` is written at the site through the tracee's
+///   `write_code` (by default a FOLL_FORCE `/proc/<pid>/mem` write,
+///   which can write the RX site; `process_vm_writev` cannot);
 /// - the host resumes with signal 0 (its stop is a SIGTRAP delivery
 ///   stop, which must not be delivered);
 /// - the expected stop is SIGTRAP with RIP = site + 3; anything else
@@ -97,15 +83,15 @@ fn proc_mem_write(pid: i32, addr: u64, bytes: &[u8]) -> Result<(), i32> {
 /// - RAX at that stop is the result, returned raw: the caller decodes
 ///   -errno ([`syscall_errno`]) and checks the call's own success
 ///   value;
-/// - the 3 saved bytes are written back and read back, a mismatch
-///   refuses by name, and then the saved registers are restored.
+/// - the 3 saved bytes are written back (through `write_code`) and
+///   read back, a mismatch refuses by name, and then the saved
+///   registers are restored.
 pub fn inject_syscall<T: Tracee>(
     tracee: &T,
     site: &PatchSite,
     nr: u64,
     args: [u64; 6],
 ) -> Result<u64, Refuse> {
-    let pid = tracee.pid();
     let mut regs = site.regs;
     regs.rax = nr;
     regs.rdi = args[0];
@@ -116,10 +102,9 @@ pub fn inject_syscall<T: Tracee>(
     regs.r9 = args[5];
     regs.rip = site.rip;
     regs.orig_rax = u64::MAX;
-    proc_mem_write(pid, site.rip, &SYSCALL_INT3).map_err(|errno| Refuse::RemoteSubstrate {
-        operation: "attach inject: write syscall; int3",
-        errno,
-    })?;
+    tracee
+        .write_code(site.rip, &SYSCALL_INT3)
+        .map_err(seam("attach inject: write syscall; int3"))?;
     tracee
         .set_regs(&regs)
         .map_err(seam("attach inject: PTRACE_SETREGS"))?;
@@ -141,10 +126,9 @@ pub fn inject_syscall<T: Tracee>(
         });
     }
     let result = after.rax;
-    proc_mem_write(pid, site.rip, &site.orig).map_err(|errno| Refuse::RemoteSubstrate {
-        operation: "attach inject: restore the site bytes",
-        errno,
-    })?;
+    tracee
+        .write_code(site.rip, &site.orig)
+        .map_err(seam("attach inject: restore the site bytes"))?;
     let mut back = [0u8; 3];
     tracee
         .read_mem(site.rip, &mut back)
