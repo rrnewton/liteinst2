@@ -16,7 +16,8 @@
 //! tracees, would revisit that. It never kills, reaps or detaches the
 //! host: the caller owns its lifetime.
 
-use crate::exec::{BudgetStop, CODE_CAP, Outcome, RunError};
+pub use crate::ArenaPlacement;
+use crate::exec::{BudgetStop, Outcome, RunError};
 use crate::o1::ChildInfo;
 use crate::refuse::Refuse;
 use crate::remote::{GuestAction, RemoteChildInfo, RemoteExecutable, SignalRegistry};
@@ -54,40 +55,6 @@ impl PatchSite {
             orig,
             regs,
         })
-    }
-}
-
-/// What the caller mapped in the host: the code region (RX) and,
-/// directly after it, the data region (RW) that holds `JitData`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ArenaPlacement {
-    pub code_base: u64,
-    pub code_len: usize,
-    pub data_addr: u64,
-    pub data_len: usize,
-}
-
-impl ArenaPlacement {
-    /// The remote layout the translation assumes: code in the first
-    /// `CODE_CAP` bytes, `JitData` directly after, all of it inside
-    /// the mapping. Anything else refuses by name.
-    fn check(&self) -> Result<(), Refuse> {
-        if self.code_len < CODE_CAP {
-            return Err(Refuse::Arch {
-                what: "attach arena: code region shorter than CODE_CAP",
-            });
-        }
-        if self.data_addr != self.code_base + CODE_CAP as u64 {
-            return Err(Refuse::Arch {
-                what: "attach arena: data region does not follow the code at CODE_CAP",
-            });
-        }
-        if self.data_len < core::mem::size_of::<JitData>() {
-            return Err(Refuse::Arch {
-                what: "attach arena: data region shorter than JitData",
-            });
-        }
-        Ok(())
     }
 }
 
@@ -353,6 +320,7 @@ mod tests {
 
     use super::*;
 
+    use crate::exec::CODE_CAP;
     use crate::tracee::PtraceTracee;
     use crate::types::Generation;
 

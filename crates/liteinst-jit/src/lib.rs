@@ -38,6 +38,7 @@ pub mod harness;
 pub mod indirect;
 pub mod o1;
 pub mod pcmap;
+mod placement;
 pub mod recovery;
 pub mod refuse;
 pub mod remote;
@@ -51,6 +52,7 @@ pub use exec::{
     Executable, Fault, FaultKind, GuestMemory, Handler, Outcome, ProcessMemory, Resume, RunError,
 };
 pub use pcmap::{CallStage, CommonStage, ExitStage, PcMap, PcMapEntry, Phase, Recovery, StubStage};
+pub use placement::ArenaPlacement;
 pub use recovery::{FaultInput, RecoveredStop, RecoveryInput, recover};
 pub use refuse::Refuse;
 pub use state::GuestState;

@@ -56,7 +56,8 @@ use liteinst_jit::o1::{
 use liteinst_jit::remote::{RemoteChildInfo, RemoteExecutable};
 
 // The attach-mode driver's host (`attach_host`).
-use liteinst_jit::attach::{ArenaPlacement, PatchSite, inject_syscall, syscall_errno};
+use liteinst_jit::ArenaPlacement;
+use liteinst_jit::attach::{PatchSite, inject_syscall, syscall_errno};
 use liteinst_jit::exec::CODE_CAP;
 use liteinst_jit::remote::ARENA_LEN;
 use liteinst_jit::tracee::AttachTracee;
@@ -583,12 +584,7 @@ fn place_attach_arena(
                 errno: syscall_errno(rax).unwrap_or(0),
             });
         }
-        return Ok(ArenaPlacement {
-            code_base: c,
-            code_len: CODE_CAP,
-            data_addr: c + CODE_CAP as u64,
-            data_len: ARENA_LEN - CODE_CAP,
-        });
+        return ArenaPlacement::new(c, CODE_CAP, c + CODE_CAP as u64, ARENA_LEN - CODE_CAP);
     }
     Err(Refuse::MappingPolicy {
         operation: "attach arena: no free hint in rel32 reach",

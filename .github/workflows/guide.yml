@@ -80,7 +80,7 @@ jobs:
         run: >
           cargo test --locked --doc
           -p liteinst -p liteinst-x86 -p liteinst-aarch64 -p liteinst-aarch64-patch -p liteinst-artifact
-          -p liteinst-admission -p liteinst-inprocess -p liteinst-launch
+          -p liteinst-admission -p liteinst-inprocess -p liteinst-launch -p liteinst-jit
       - name: Upload Pages artifact
         if: vars.PAGES_ENABLED == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3

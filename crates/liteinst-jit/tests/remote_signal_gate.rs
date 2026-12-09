@@ -4967,11 +4967,12 @@ fn bound_census_refuses_unsupported_attributes() {
 
 /// Bound inventory (I1-H H2d): `tests/*.rs` against the reviewed
 /// table. Armed files run their own `bound_census`; streaming_golden
-/// starts no child and is exempt.
+/// and arena_placement start no child and are exempt.
 #[test]
 fn bound_inventory() {
     use deadline::BoundRole::{Armed, Exempt};
     deadline::bound_inventory(&[
+        ("arena_placement.rs", Exempt),
         ("budget_tail.rs", Armed),
         ("custody.rs", Armed),
         ("generation_events.rs", Armed),
