@@ -39,19 +39,21 @@
 //! outcome by name — including async stops in the common exit
 //! of an INDIRECT exit and at generated PCs with no pcmap entry; no transparency
 //! claim is made beyond the tested shapes. In-region indirect transfers resolve
-//! as in-process (P1b.1), with new code installed through `/proc/<pid>/mem` and
+//! as in-process (P1b.1), with new code installed through the tracee's
+//! `write_code` (by default a `/proc/<pid>/mem` write) and
 //! refused by name while a signal frame is live; threads and exec
 //! successors stay refused exactly as in-process. Every ptrace,
-//! cross-process memory and wait request to the child goes
-//! through the tracee seam (`crate::tracee`); `/proc` reads, the
-//! `/proc/<pid>/mem` install and the tracer's own signals use the
-//! child's pid directly. This module
+//! cross-process memory, code-install and wait request to the child
+//! goes through the tracee seam (`crate::tracee`); `/proc` reads use
+//! the child's pid directly, and the tracer's own signals (test seams
+//! only) live in `remote/seams.rs`. Custody of the child (`Custody`)
+//! holds the only kill: an owned child's drop. This module
 //! is a substrate for later P1b stages, not a public API
 //! contract, and makes no whole-program claim.
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use crate::decode::{InsnClass, NondetKind};
 use crate::exec::{
@@ -59,6 +61,7 @@ use crate::exec::{
     budget_finish_into, outcome_at, syscall_guard,
 };
 use crate::indirect::{IndirectKind, ResolveError, Resolved};
+use crate::owned::OwnedChild;
 use crate::pcmap::{CallStage, CommonStage, ExitStage, Phase as MapPhase, Recovery as MapRecovery};
 use crate::recovery::{FaultInput, RecoveryInput};
 use crate::refuse::Refuse;
@@ -68,6 +71,24 @@ use crate::translate::{
     ExitStyle, TranslateOptions, Translation, translate_roots_with_options, translate_with_options,
 };
 use crate::types::{CountProfile, RegionFacts};
+
+#[cfg(feature = "test-seams")]
+use crate::owned::LAST_REAP;
+
+#[cfg(feature = "test-seams")]
+mod seams;
+
+pub(crate) mod checked;
+
+use self::checked::Checked;
+
+/// The owned child's ptrace options (W1 K1'): syscall
+/// stops are distinguishable from plain traps, and with EXITKILL the
+/// kernel sends the child SIGKILL when this tracing thread exits
+/// (kernel/ptrace.c, `exit_ptrace`), so a tracer that dies never leaves
+/// its child to run on untraced. The one use is the owned spawn's
+/// `set_options`; the source guard pins both.
+const OWNED_PTRACE_OPTIONS: libc::c_int = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL;
 
 const PAGE: usize = 4096;
 /// Child arena layout mirrors the in-process arena: code in the
@@ -591,6 +612,54 @@ fn seam_err(operation: &'static str) -> impl FnOnce(Errno) -> Refuse {
     move |Errno(errno)| Refuse::RemoteSubstrate { operation, errno }
 }
 
+/// The errno a substrate refusal carries (0 for any other refusal).
+fn substrate_errno(r: &Refuse) -> i32 {
+    match r {
+        Refuse::RemoteSubstrate { errno, .. } => *errno,
+        _ => 0,
+    }
+}
+
+/// One failed memory request, classified (W1 K1').
+#[derive(Debug, PartialEq)]
+enum MemErr {
+    /// EFAULT: the address is not mapped as the access needs, which is
+    /// what native execution meets too, so the caller keeps its
+    /// native-faithful result (a guest fault, or the guest call's own
+    /// EFAULT).
+    Fault,
+    /// Any other errno (EPERM, EACCES, EIO, or ESRCH after which the
+    /// checked seam is `Gone`): the tracer's failure, not the guest's,
+    /// refused by `operation` with the errno, never relabelled as a
+    /// guest fault and never read as success.
+    Refuse(Refuse),
+}
+
+/// The one place a memory failure is classified.
+fn mem_err(e: Refuse, operation: &'static str) -> MemErr {
+    match substrate_errno(&e) {
+        libc::EFAULT => MemErr::Fault,
+        errno => MemErr::Refuse(Refuse::RemoteSubstrate { operation, errno }),
+    }
+}
+
+/// The P1b.1 indirect resolve's read fault at `addr`, given the failed
+/// read the resolve's reader kept: EFAULT is a guest fault, as an
+/// unmapped operand faults natively too; any other errno is refused by
+/// name, never reported as a guest SIGSEGV; a fault with no failed read
+/// recorded cannot be classified and is refused by name too.
+fn indirect_read_fault(failed: Option<Refuse>, addr: u64) -> IndirectStop {
+    let operation = "indirect resolve: read the branch operand";
+    match failed.map(|e| mem_err(e, operation)) {
+        Some(MemErr::Fault) => IndirectStop::Fault { addr },
+        Some(MemErr::Refuse(r)) => IndirectStop::Refuse(r),
+        None => IndirectStop::Refuse(Refuse::RemoteSubstrate {
+            operation,
+            errno: 0,
+        }),
+    }
+}
+
 fn get_regs(t: &(impl Tracee + ?Sized)) -> Result<libc::user_regs_struct, Refuse> {
     t.get_regs().map_err(seam_err("PTRACE_GETREGS"))
 }
@@ -615,15 +684,6 @@ fn read_mem(t: &(impl Tracee + ?Sized), addr: u64, buf: &mut [u8]) -> Result<(),
 /// only with the test-only `test-seams` feature.
 #[cfg(feature = "test-seams")]
 static TRACER_WRITES: std::sync::Mutex<Vec<(i32, u64, usize)>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(feature = "test-seams")]
-std::thread_local! {
-    /// Test seam (H3k): the wait status the last [`ChildGuard`] on
-    /// this thread reaped, with its pid, so a test spawn can name a
-    /// setup failure from the status the child's owner collected.
-    static LAST_REAP: core::cell::Cell<Option<(i32, i32)>> =
-        const { core::cell::Cell::new(None) };
-}
 
 /// The step a `remote_child` test-setup exit status names (H3k; see
 /// `spawn_bytes_with_args_for_test`).
@@ -1067,21 +1127,6 @@ mod planted {
         Err("native step successor not mapped")
     }
 
-    /// A FOLL_FORCE write of all of `bytes` at `addr` through
-    /// `/proc/<pid>/mem`; a short write fails with EIO.
-    fn proc_mem_write(pid: i32, addr: u64, bytes: &[u8]) -> Result<(), i32> {
-        use std::os::unix::fs::FileExt;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(format!("/proc/{pid}/mem"))
-            .map_err(|e| e.raw_os_error().unwrap_or(0))?;
-        match file.write_at(bytes, addr) {
-            Ok(n) if n == bytes.len() => Ok(()),
-            Ok(_) => Err(libc::EIO),
-            Err(e) => Err(e.raw_os_error().unwrap_or(0)),
-        }
-    }
-
     fn read_word(t: &(impl Tracee + ?Sized), addr: u64) -> Result<u64, i32> {
         let mut word = [0u8; 8];
         t.read_mem(addr, &mut word).map_err(|Errno(errno)| errno)?;
@@ -1117,8 +1162,10 @@ mod planted {
             word_addr,
             serial,
         };
-        let failed = match proc_mem_write(pid, word_addr, &bytes) {
-            Err(errno) => Some(refuse("native step breakpoint write failed", errno)),
+        // The int3 goes through the tracee's code write (W1 K1'), so the
+        // checked seam sees it like every other write.
+        let failed = match t.write_code(word_addr, &bytes) {
+            Err(Errno(errno)) => Some(refuse("native step breakpoint write failed", errno)),
             Ok(()) if read_word(t, word_addr) != Ok(patched) => {
                 Some(refuse("native step breakpoint readback mismatch", 0))
             }
@@ -1138,8 +1185,8 @@ mod planted {
         t: &(impl Tracee + ?Sized),
         token: &JitPlantedBreakpoint,
     ) -> Result<(), Refuse> {
-        proc_mem_write(t.pid(), token.word_addr, &token.saved_word.to_le_bytes())
-            .map_err(|errno| refuse("breakpoint restore failed", errno))?;
+        t.write_code(token.word_addr, &token.saved_word.to_le_bytes())
+            .map_err(|Errno(errno)| refuse("breakpoint restore failed", errno))?;
         verify_restored(t, token)
     }
 
@@ -1268,13 +1315,13 @@ fn judge_breakpoint_stop(
 /// `finish` before the stop is acted on, and
 /// `Drop` on an early return or an unwind. A failed restore poisons the
 /// executable, so the guest is never resumed on a torn text.
-struct BreakpointScope<'a> {
-    exe: &'a RemoteExecutable,
+struct BreakpointScope<'a, T: Tracee> {
+    exe: &'a RemoteExecutable<T>,
     token: JitPlantedBreakpoint,
     armed: bool,
 }
 
-impl BreakpointScope<'_> {
+impl<T: Tracee> BreakpointScope<'_, T> {
     /// Restore and read back, once; a failure poisons the executable
     /// and refuses as "breakpoint restore failed".
     fn finish(&mut self) -> Result<(), RunError> {
@@ -1301,7 +1348,11 @@ impl BreakpointScope<'_> {
     }
 }
 
-impl Drop for BreakpointScope<'_> {
+impl<T: Tracee> Drop for BreakpointScope<'_, T> {
+    /// After an ECHILD (the custody `Retired`) or a reap, the checked
+    /// seam refuses the restore's write with no request at all, so the
+    /// executable is poisoned and nothing is written into a pid that may
+    /// be reused (W1 K1').
     fn drop(&mut self) {
         if self.armed && planted::restore(&self.exe.guard.tracee, &self.token).is_err() {
             self.exe.poisoned.set(true);
@@ -1404,39 +1455,45 @@ fn stop_siginfo(t: &(impl Tracee + ?Sized), sig: i32) -> Option<(i32, i32, u64)>
     Some((info.si_signo, info.si_code, addr))
 }
 
-/// Owns the traced child. A spawned child is killed and reaped on
-/// every drop path (success, refusal, fault or substrate error), so
-/// no early return can leak a process. An attached guard
-/// (`attach_inner`) is built `reaped`, so it is neither killed nor
-/// reaped, and its caller owns the process.
-struct ChildGuard {
-    /// `None` for an attached guard.
-    child: Option<Child>,
-    pid: i32,
-    /// The child as the tracee seam reaches it (the same pid).
-    tracee: PtraceTracee,
-    reaped: bool,
+/// Custody of the traced thread: the tracee every
+/// request goes through, behind the checked seam ([`Checked`]), and,
+/// for a child this executable spawned, the owned child. Custody itself
+/// can neither kill nor reap. A spawned child (`owned: Some`) ends when
+/// the custody drops, on every path (success, refusal, fault or
+/// substrate error), as the one decision `owned::cleanup` over the
+/// seam's state says, so no early return can leak a process. An
+/// attached custody (`attach_inner`, `owned: None`) is never killed,
+/// reaped, resumed or waited on by its drop, and its caller owns the
+/// process.
+pub(crate) struct Custody<T> {
+    /// The thread as the tracee seam reaches it, through the checked
+    /// seam: no request can go around its state.
+    tracee: Checked<T>,
+    /// The child this executable spawned; `None` for an attached
+    /// tracee, and after the engine's own wait reaped an ended guest
+    /// (`OwnedChild::release_reaped`).
+    owned: Option<OwnedChild>,
 }
 
-impl ChildGuard {
-    fn kill_reap(&mut self) {
-        if self.reaped {
-            return;
-        }
-        self.reaped = true;
-        #[cfg_attr(not(feature = "test-seams"), allow(unused_variables))]
-        let status = self.tracee.kill_reap();
-        #[cfg(feature = "test-seams")]
-        LAST_REAP.with(|c| c.set(Some((self.pid, status))));
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.wait();
+#[cfg(any(test, feature = "test-seams"))]
+impl<T> Custody<T> {
+    /// Custody of a tracee the caller owns: nothing in it can kill,
+    /// reap or wait on the process.
+    fn attached(tracee: T) -> Custody<T> {
+        Custody {
+            tracee: Checked::new(tracee),
+            owned: None,
         }
     }
 }
 
-impl Drop for ChildGuard {
+impl<T> Drop for Custody<T> {
+    /// The owned child ends as the seam's state decides (the one
+    /// cleanup decision); an attached custody owns none and makes no request.
     fn drop(&mut self) {
-        self.kill_reap();
+        if let Some(owned) = self.owned.take() {
+            owned.finish(crate::owned::cleanup(self.tracee.state()));
+        }
     }
 }
 
@@ -1668,75 +1725,77 @@ const TRAP_HWBKPT: i32 = 4;
 /// error, and panic unwinding. Errors are ignored (a child that
 /// already ended has no debug registers left to clear).
 #[cfg(feature = "test-seams")]
-struct DebugRegGuard {
-    tracee: PtraceTracee,
+struct DebugRegGuard<'a, T: Tracee> {
+    tracee: &'a T,
 }
 
 #[cfg(feature = "test-seams")]
-impl Drop for DebugRegGuard {
+impl<T: Tracee> Drop for DebugRegGuard<'_, T> {
     fn drop(&mut self) {
-        let _ = poke_debugreg(&self.tracee, 7, 0);
-        let _ = poke_debugreg(&self.tracee, 0, 0);
+        let _ = poke_debugreg(self.tracee, 7, 0);
+        let _ = poke_debugreg(self.tracee, 0, 0);
     }
 }
 
-/// A prepared remote direct-block executable. Dropping it
-/// kills and reaps the child on every path.
-pub struct RemoteExecutable {
-    guard: ChildGuard,
-    info: RemoteChildInfo,
-    translation: Option<Translation>,
-    profile: CountProfile,
-    registry: SignalRegistry,
+/// The test-seam state of one [`RemoteExecutable`] (test seams only).
+/// Every field is inert until a `*_for_test` setter, or
+/// `force_install_failure_after`, sets it; `Default` is that inert
+/// state, which every constructor starts from.
+#[cfg(feature = "test-seams")]
+#[derive(Default)]
+struct Seams {
     /// Test seam, inert unless set: see
     /// `set_pre_redirected_step_signal_for_test` (one-shot: taken
     /// by the first redirected step).
-    #[cfg(feature = "test-seams")]
     pre_redirected_step_signal: core::cell::Cell<Option<i32>>,
     /// Test seams, inert unless set: see
     /// `set_pre_original_step_plan_for_test` (the one-shot
     /// `set_pre_original_step_signal_for_test` is the plan [1])
     /// and `set_arrival_for_test`.
-    #[cfg(feature = "test-seams")]
     step_plans: core::cell::RefCell<Vec<StepPlan>>,
     /// The frame depth of the step being attempted (I1-H H2d seams).
-    #[cfg(feature = "test-seams")]
     seam_depth: core::cell::Cell<usize>,
     /// `(depth, index, sig)`: signals to send at SYSCALL-arm enter
     /// stops (I1-H H2d), and the enter stops seen per depth this run.
-    #[cfg(feature = "test-seams")]
     enter_stop_signals: core::cell::RefCell<Vec<(usize, usize, i32)>>,
-    #[cfg(feature = "test-seams")]
     enter_stops: core::cell::RefCell<Vec<usize>>,
     /// Fill the scratch with this byte before staging and read it back
     /// after each restore (I1-H H2d).
-    #[cfg(feature = "test-seams")]
     scratch_canary: Option<u8>,
     /// Fail the staged-scratch restore after a step that ended
     /// `EntryInterrupted` (I1-H H2d).
-    #[cfg(feature = "test-seams")]
     fail_scratch_restore: bool,
-    #[cfg(feature = "test-seams")]
     arrival: Option<ArrivalSeam>,
-    #[cfg(feature = "test-seams")]
     arrival_report: std::cell::RefCell<ArrivalReport>,
-    #[cfg(feature = "test-seams")]
     poll_budget: Option<u64>,
     /// Test seam, inert unless set: see
     /// `set_nspid_status_for_test`.
-    #[cfg(feature = "test-seams")]
     nspid_status_override: Option<String>,
     /// Test seam, inert unless set: see
     /// `set_zero_raw_poll_at_restore_for_test`.
-    #[cfg(feature = "test-seams")]
     zero_raw_poll_at_restore: bool,
     /// Test seam, inert unless set: see
     /// `set_w3_guard_perturb_for_test`.
-    #[cfg(feature = "test-seams")]
     w3_guard_perturb: Option<W3Perturb>,
     /// Test seam, inert unless set: see `set_kgen_seam_for_test`.
-    #[cfg(feature = "test-seams")]
     kgen_seam: core::cell::Cell<Option<(i32, u32)>>,
+    /// Test seam, one-shot: see `force_install_failure_after`.
+    install_failure_after: core::cell::Cell<Option<usize>>,
+}
+
+/// A prepared remote direct-block executable over the tracee `T`.
+/// Dropping one that spawned its child kills and reaps that child on
+/// every path (its custody's owned child); one over an attached
+/// tracee never kills, reaps or waits.
+pub struct RemoteExecutable<T: Tracee = PtraceTracee> {
+    guard: Custody<T>,
+    info: RemoteChildInfo,
+    translation: Option<Translation>,
+    profile: CountProfile,
+    registry: SignalRegistry,
+    /// Every test seam's state (test seams only).
+    #[cfg(feature = "test-seams")]
+    seams: Seams,
     /// The translation carries budget stubs (`prepare_budgeted`).
     rcb_budget: bool,
     /// The budget run in progress, if any (`run_budgeted`).
@@ -1745,6 +1804,13 @@ pub struct RemoteExecutable {
     /// started (witness W2; see `single_steps_for_test`).
     #[cfg(feature = "test-seams")]
     single_steps: core::cell::Cell<u64>,
+    /// Original-step ATTEMPTS, in every build (W1 I11):
+    /// `step_original` counts one after its plant and before its resume
+    /// request, so a step that is refused or interrupted later is still
+    /// counted. A landing with a nonzero count is `landed.stepped` and
+    /// earns no credit. Distinct from `breakpoint_steps`, which counts
+    /// accepted completions (test seams). Reset with the W2 witnesses.
+    original_step_attempts: core::cell::Cell<u64>,
     /// Original instructions run to a planted int3 and accepted
     /// (`step_original`) since the last budget run
     /// started (witness W2; see `breakpoint_steps_for_test`).
@@ -1770,19 +1836,17 @@ pub struct RemoteExecutable {
     roots: BTreeSet<u64>,
     /// Successful retranslations (`retranslations()` test seam).
     retranslations: u64,
-    /// `/proc/<pid>/mem` write calls made by P1b.1 installs
+    /// Code writes (the tracee's `write_code`, by default a
+    /// `/proc/<pid>/mem` write) made by P1b.1 installs
     /// (`proc_mem_writes()` test seam).
     proc_mem_writes: core::cell::Cell<u64>,
-    /// An install failed after writing part of a new image, so the
-    /// arena may be torn: every later run refuses by name and the
-    /// guest is never resumed on it.
+    /// An install's code write failed (and may have written part of a
+    /// new image), so the arena may be torn: every later run refuses by
+    /// name and the guest is never resumed on it.
     poisoned: core::cell::Cell<bool>,
-    /// Test seam, one-shot: see `force_install_failure_after`.
-    #[cfg(feature = "test-seams")]
-    install_failure_after: core::cell::Cell<Option<usize>>,
 }
 
-impl RemoteExecutable {
+impl RemoteExecutable<PtraceTracee> {
     pub fn spawn_named(child_bin: &std::path::Path, fixture_name: &str) -> Result<Self, Refuse> {
         Self::spawn(child_bin, vec![fixture_name.to_string()])
     }
@@ -1877,7 +1941,8 @@ impl RemoteExecutable {
     /// child). They follow the block slot, which carries an empty
     /// `block:` when `blocked` is empty. A child that exits with a
     /// setup status (80-89) before its handshake is refused with the
-    /// step's name, from the wait status its [`ChildGuard`] reaped.
+    /// step's name, from the wait status its owned child (`OwnedChild`)
+    /// reaped when it dropped.
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn spawn_bytes_with_args_for_test(
@@ -1922,21 +1987,26 @@ impl RemoteExecutable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|w| w.0 != pid);
-        let mut guard = ChildGuard {
-            child: Some(child),
-            pid,
-            tracee: PtraceTracee::new(pid),
-            reaped: false,
+        let owned = OwnedChild::new(child).map_err(|Errno(errno)| Refuse::RemoteSubstrate {
+            operation: "owned child: open its pidfd",
+            errno,
+        })?;
+        let mut guard = Custody {
+            tracee: Checked::new(PtraceTracee::new(pid)),
+            owned: Some(owned),
         };
         let mut raw = [0u8; 56];
         let mut dump = [0u8; 65 * 32];
         {
-            let out = guard.child.as_mut().and_then(|c| c.stdout.as_mut()).ok_or(
-                Refuse::RemoteSubstrate {
-                    operation: "remote child stdout",
-                    errno: 0,
-                },
-            )?;
+            let out =
+                guard
+                    .owned
+                    .as_mut()
+                    .and_then(|o| o.stdout())
+                    .ok_or(Refuse::RemoteSubstrate {
+                        operation: "remote child stdout",
+                        errno: 0,
+                    })?;
             out.read_exact(&mut raw)
                 .map_err(|_| Refuse::RemoteSubstrate {
                     operation: "read remote child setup",
@@ -1972,13 +2042,11 @@ impl RemoteExecutable {
                 errno: 0,
             });
         }
-        // Syscall stops must be distinguishable from plain traps. With
-        // EXITKILL the kernel sends the child SIGKILL when this tracer
-        // exits (kernel/ptrace.c, `exit_ptrace`), so a tracer that dies
-        // never leaves its child to run on untraced.
+        // OWNED_PTRACE_OPTIONS: syscall stops distinguishable from plain
+        // traps, and EXITKILL (see the constant).
         guard
             .tracee
-            .set_options(libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL)
+            .set_options(OWNED_PTRACE_OPTIONS)
             .map_err(seam_err("PTRACE_SETOPTIONS"))?;
         // Seed the mirror mask from the stopped child's actual
         // kernel state, never from the request that produced it.
@@ -1987,44 +2055,28 @@ impl RemoteExecutable {
             ..SignalRegistry::default()
         };
         registry.set_mask(read_sigblk(pid)?);
-        Ok(RemoteExecutable {
+        Ok(Self::with_custody(guard, info, registry))
+    }
+}
+
+impl<T: Tracee> RemoteExecutable<T> {
+    /// An unprepared executable over `guard`: the state `spawn` and
+    /// `attach_inner` both start from (no translation, every counter
+    /// 0, not poisoned, every test seam inert).
+    fn with_custody(guard: Custody<T>, info: RemoteChildInfo, registry: SignalRegistry) -> Self {
+        RemoteExecutable {
             guard,
             info,
             translation: None,
             profile: CountProfile::BranchesAndInstructions,
             registry,
             #[cfg(feature = "test-seams")]
-            pre_redirected_step_signal: core::cell::Cell::new(None),
-            #[cfg(feature = "test-seams")]
-            step_plans: core::cell::RefCell::new(Vec::new()),
-            #[cfg(feature = "test-seams")]
-            seam_depth: core::cell::Cell::new(0),
-            #[cfg(feature = "test-seams")]
-            enter_stop_signals: core::cell::RefCell::new(Vec::new()),
-            #[cfg(feature = "test-seams")]
-            enter_stops: core::cell::RefCell::new(Vec::new()),
-            #[cfg(feature = "test-seams")]
-            scratch_canary: None,
-            #[cfg(feature = "test-seams")]
-            fail_scratch_restore: false,
-            #[cfg(feature = "test-seams")]
-            arrival: None,
-            #[cfg(feature = "test-seams")]
-            arrival_report: std::cell::RefCell::new(ArrivalReport::default()),
-            #[cfg(feature = "test-seams")]
-            poll_budget: None,
-            #[cfg(feature = "test-seams")]
-            nspid_status_override: None,
-            #[cfg(feature = "test-seams")]
-            zero_raw_poll_at_restore: false,
-            #[cfg(feature = "test-seams")]
-            w3_guard_perturb: None,
-            #[cfg(feature = "test-seams")]
-            kgen_seam: core::cell::Cell::new(None),
+            seams: Seams::default(),
             rcb_budget: false,
             budget_run: None,
             #[cfg(feature = "test-seams")]
             single_steps: core::cell::Cell::new(0),
+            original_step_attempts: core::cell::Cell::new(0),
             #[cfg(feature = "test-seams")]
             breakpoint_steps: core::cell::Cell::new(0),
             expected_breakpoint_serial: core::cell::Cell::new(0),
@@ -2038,9 +2090,7 @@ impl RemoteExecutable {
             retranslations: 0,
             proc_mem_writes: core::cell::Cell::new(0),
             poisoned: core::cell::Cell::new(false),
-            #[cfg(feature = "test-seams")]
-            install_failure_after: core::cell::Cell::new(None),
-        })
+        }
     }
 
     pub fn info(&self) -> RemoteChildInfo {
@@ -2092,8 +2142,15 @@ impl RemoteExecutable {
             return Ok(step);
         }
         let mut raw = [0u8; 32];
-        if read_mem(&self.guard.tracee, state.rsi, &mut raw).is_err() {
-            return Ok(step);
+        if let Err(e) = read_mem(&self.guard.tracee, state.rsi, &mut raw) {
+            // EFAULT: an unmapped `act`, which the guest's own call meets
+            // natively too (it returns EFAULT), so it runs unmirrored as
+            // before. Any other errno is the tracer's failure: refused by
+            // name before the guest's call can run.
+            return match mem_err(e, "sigaction pre-step: read the guest's new action") {
+                MemErr::Fault => Ok(step),
+                MemErr::Refuse(r) => Err(r),
+            };
         }
         let handler = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         if handler <= 1 {
@@ -2107,7 +2164,7 @@ impl RemoteExecutable {
         }
         let scratch = self.scratch_addr();
         #[cfg(feature = "test-seams")]
-        if let Some(c) = self.scratch_canary {
+        if let Some(c) = self.seams.scratch_canary {
             write_mem(&self.guard.tracee, scratch, &[c; 32])?;
         }
         let mut saved = [0u8; 32];
@@ -2133,11 +2190,12 @@ impl RemoteExecutable {
     /// by name.
     fn own_pid_in_child_ns(&self) -> Option<i32> {
         #[cfg(feature = "test-seams")]
-        if let Some(text) = &self.nspid_status_override {
-            return parse_nspid(text, self.guard.pid);
+        if let Some(text) = &self.seams.nspid_status_override {
+            return parse_nspid(text, self.guard.tracee.pid());
         }
-        let text = std::fs::read_to_string(format!("/proc/{}/status", self.guard.pid)).ok()?;
-        parse_nspid(&text, self.guard.pid)
+        let text =
+            std::fs::read_to_string(format!("/proc/{}/status", self.guard.tracee.pid())).ok()?;
+        parse_nspid(&text, self.guard.tracee.pid())
     }
 
     /// Gate one guest `rt_sigqueueinfo` (`pid, sig, info`) or
@@ -2217,7 +2275,7 @@ impl RemoteExecutable {
         }
         let staged = self.scratch_addr();
         #[cfg(feature = "test-seams")]
-        if let Some(c) = self.scratch_canary {
+        if let Some(c) = self.seams.scratch_canary {
             write_mem(&self.guard.tracee, staged, &[c; SIGINFO_LEN])?;
         }
         let mut saved = [0u8; SIGINFO_LEN];
@@ -2248,17 +2306,25 @@ impl RemoteExecutable {
     ) -> Result<(), Refuse> {
         #[cfg(feature = "test-seams")]
         {
-            self.arrival_report.borrow_mut().sigaction_finishes += 1;
+            self.seams.arrival_report.borrow_mut().sigaction_finishes += 1;
         }
         // Only a successful call copied the previous kernel
         // action out; an errored call (EINVAL/EFAULT) left
         // guest oldact memory untouched and so must we.
+        // The guest's call succeeded, so the guest now holds that its
+        // `oldact` names its previous handler: a write that fails must
+        // stop the run by name, never let it continue as if the write
+        // happened (W1 K1').
         if step_rax == 0 && step.oldact_addr != 0 && step.prev_visible.is_custom() {
-            let _ = write_mem(
+            write_mem(
                 &self.guard.tracee,
                 step.oldact_addr,
                 &step.prev_visible.handler.to_le_bytes(),
-            );
+            )
+            .map_err(|e| Refuse::RemoteSubstrate {
+                operation: "sigaction finish: write the guest's old action",
+                errno: substrate_errno(&e),
+            })?;
         }
         if !(1..=64).contains(&step.sig) {
             return Ok(());
@@ -2441,7 +2507,7 @@ impl RemoteExecutable {
 
     #[doc(hidden)]
     pub fn child_pid_for_test(&self) -> i32 {
-        self.guard.pid
+        self.guard.tracee.pid()
     }
 
     /// Test seam: when set, the tracer sends `sig` to its own
@@ -2458,7 +2524,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_pre_redirected_step_signal_for_test(&mut self, sig: Option<i32>) {
-        self.pre_redirected_step_signal.set(sig);
+        self.seams.pre_redirected_step_signal.set(sig);
     }
 
     /// Current test-seam setting: `None` unless a test set it, and
@@ -2466,7 +2532,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn pre_redirected_step_signal_for_test(&self) -> Option<i32> {
-        self.pre_redirected_step_signal.get()
+        self.seams.pre_redirected_step_signal.get()
     }
 
     /// Test seam (I1-H W3 evidence): when set, the tracer sends
@@ -2500,7 +2566,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_pre_original_step_plan_for_test(&mut self, sig: i32, per_insn: Vec<u32>) {
-        self.step_plans.get_mut().clear();
+        self.seams.step_plans.get_mut().clear();
         self.set_step_plan_for_test(StepKind::Cpuid, 0, sig, per_insn);
     }
 
@@ -2518,7 +2584,7 @@ impl RemoteExecutable {
         sig: i32,
         per_step: Vec<u32>,
     ) {
-        let plans = self.step_plans.get_mut();
+        let plans = self.seams.step_plans.get_mut();
         plans.retain(|p| (p.kind, p.depth) != (kind, depth));
         plans.push(StepPlan {
             kind,
@@ -2535,7 +2601,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_enter_stop_signals_for_test(&mut self, depth: usize, signals: &[(usize, i32)]) {
-        let v = self.enter_stop_signals.get_mut();
+        let v = self.seams.enter_stop_signals.get_mut();
         v.retain(|e| e.0 != depth);
         v.extend(signals.iter().map(|&(index, sig)| (depth, index, sig)));
     }
@@ -2545,7 +2611,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_scratch_canary_for_test(&mut self, canary: Option<u8>) {
-        self.scratch_canary = canary;
+        self.seams.scratch_canary = canary;
     }
 
     /// Test seam (I1-H H2d): make the staged-scratch restore fail after
@@ -2554,7 +2620,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_fail_scratch_restore_for_test(&mut self, fail: bool) {
-        self.fail_scratch_restore = fail;
+        self.seams.fail_scratch_restore = fail;
     }
 
     /// Test seam: arm (or clear) the [`ArrivalSeam`] for the
@@ -2562,8 +2628,8 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_arrival_for_test(&mut self, arrival: Option<ArrivalSeam>) {
-        self.arrival = arrival;
-        *self.arrival_report.borrow_mut() = ArrivalReport::default();
+        self.seams.arrival = arrival;
+        *self.seams.arrival_report.borrow_mut() = ArrivalReport::default();
     }
 
     /// Test seam: replace `POLL_BUDGET` (block entries between
@@ -2580,7 +2646,7 @@ impl RemoteExecutable {
             budget != Some(0),
             "poll budget seam: 0 breaks the raw-0-only-on-the-poll-path invariant"
         );
-        self.poll_budget = budget;
+        self.seams.poll_budget = budget;
     }
 
     /// Test seam (I1-H H2): replace the status text the `NSpid`
@@ -2592,7 +2658,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_nspid_status_for_test(&mut self, text: Option<String>) {
-        self.nspid_status_override = text;
+        self.seams.nspid_status_override = text;
     }
 
     /// Test seam (I1-H H2a): present a raw poll budget of 0 at
@@ -2601,7 +2667,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_zero_raw_poll_at_restore_for_test(&mut self, on: bool) {
-        self.zero_raw_poll_at_restore = on;
+        self.seams.zero_raw_poll_at_restore = on;
     }
 
     /// Test seam (I1-H H2b): perturb one comparand of the W3
@@ -2611,7 +2677,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_w3_guard_perturb_for_test(&mut self, perturb: Option<W3Perturb>) {
-        self.w3_guard_perturb = perturb;
+        self.seams.w3_guard_perturb = perturb;
     }
 
     /// Test seam (H3k): `Some((code, skip))` rewrites the `si_code`
@@ -2628,7 +2694,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_kgen_seam_for_test(&mut self, seam: Option<(i32, u32)>) {
-        self.kgen_seam.set(seam);
+        self.seams.kgen_seam.set(seam);
     }
 
     /// Test seam (H3k): the kgen seam as it stands
@@ -2636,7 +2702,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn kgen_seam_for_test(&self) -> Option<(i32, u32)> {
-        self.kgen_seam.get()
+        self.seams.kgen_seam.get()
     }
 
     /// Test seam: add `offset` to the RIP that
@@ -2681,14 +2747,14 @@ impl RemoteExecutable {
     /// site's own `stop_siginfo`.
     #[cfg(feature = "test-seams")]
     fn apply_kgen_seam(&self, status: i32) -> Result<(), Refuse> {
-        let Some((code, skip)) = self.kgen_seam.get() else {
+        let Some((code, skip)) = self.seams.kgen_seam.get() else {
             return Ok(());
         };
         let Some(mut info) = self.delivery_stop_siginfo(status) else {
             return Ok(());
         };
         if skip > 0 {
-            self.kgen_seam.set(Some((code, skip - 1)));
+            self.seams.kgen_seam.set(Some((code, skip - 1)));
             return Ok(());
         }
         info.si_code = code;
@@ -2697,8 +2763,8 @@ impl RemoteExecutable {
             .set_siginfo(&info)
             .map_err(seam_err("PTRACE_SETSIGINFO (test kgen seam)"))?;
         if get_siginfo(&self.guard.tracee)?.si_code == code {
-            self.kgen_seam.set(None);
-            self.arrival_report.borrow_mut().kgen_rewrites += 1;
+            self.seams.kgen_seam.set(None);
+            self.seams.arrival_report.borrow_mut().kgen_rewrites += 1;
         }
         Ok(())
     }
@@ -2720,7 +2786,8 @@ impl RemoteExecutable {
             )
         };
         let word = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-        self.arrival_report
+        self.seams
+            .arrival_report
             .borrow_mut()
             .siginfo_seen
             .push(SeenSiginfo {
@@ -2737,7 +2804,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     fn mark_syscall_entry(&self) {
         if let Ok(regs) = get_regs(&self.guard.tracee) {
-            let mut report = self.arrival_report.borrow_mut();
+            let mut report = self.seams.arrival_report.borrow_mut();
             let poll_exits = report.poll_exits;
             report.syscall_marks.push(SyscallMark {
                 nr: regs.orig_rax,
@@ -2773,7 +2840,7 @@ impl RemoteExecutable {
     fn poll_budget(&self) -> u64 {
         #[cfg(feature = "test-seams")]
         {
-            self.poll_budget.unwrap_or(POLL_BUDGET)
+            self.seams.poll_budget.unwrap_or(POLL_BUDGET)
         }
         #[cfg(not(feature = "test-seams"))]
         {
@@ -2785,7 +2852,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn arrival_report_for_test(&self) -> ArrivalReport {
-        self.arrival_report.borrow().clone()
+        self.seams.arrival_report.borrow().clone()
     }
 
     /// Test seam: the child's DR0 and DR7 as `PTRACE_PEEKUSER`
@@ -2807,18 +2874,20 @@ impl RemoteExecutable {
         self.translation.as_ref()
     }
 
-    /// Arm the arrival breakpoint for one run; the guard clears
-    /// it on every exit path.
+    /// Arm `arrival`'s breakpoint in `tracee` for one run; the guard
+    /// clears it on every exit path. It borrows only the tracee, so
+    /// the run can still change the executable's other fields.
     #[cfg(feature = "test-seams")]
-    fn arm_arrival(&self) -> Result<Option<DebugRegGuard>, Refuse> {
-        let Some(seam) = self.arrival else {
+    fn arm_arrival(
+        tracee: &Checked<T>,
+        arrival: Option<ArrivalSeam>,
+    ) -> Result<Option<DebugRegGuard<'_, Checked<T>>>, Refuse> {
+        let Some(seam) = arrival else {
             return Ok(None);
         };
-        let guard = DebugRegGuard {
-            tracee: self.guard.tracee,
-        };
-        poke_debugreg(&self.guard.tracee, 0, seam.gen_pc)?;
-        poke_debugreg(&self.guard.tracee, 7, DR7_L0)?;
+        let guard = DebugRegGuard { tracee };
+        poke_debugreg(tracee, 0, seam.gen_pc)?;
+        poke_debugreg(tracee, 7, DR7_L0)?;
         Ok(Some(guard))
     }
 
@@ -2827,7 +2896,7 @@ impl RemoteExecutable {
     /// hardware-breakpoint stop at any other PC.
     #[cfg(feature = "test-seams")]
     fn filter_arrival_stops(&self, mut status: i32) -> Result<i32, Refuse> {
-        let Some(seam) = self.arrival else {
+        let Some(seam) = self.seams.arrival else {
             return Ok(status);
         };
         let t = &self.guard.tracee;
@@ -2840,7 +2909,7 @@ impl RemoteExecutable {
                 return Ok(status);
             }
             let mut regs = get_regs(t)?;
-            if regs.rip != seam.gen_pc || self.arrival_report.borrow().sent {
+            if regs.rip != seam.gen_pc || self.seams.arrival_report.borrow().sent {
                 return Err(remote_err("arrival breakpoint stop at an unexpected pc"));
             }
             // What an arrival at this hit would recover to: the
@@ -2849,7 +2918,7 @@ impl RemoteExecutable {
             // (RF aside), and `kill` sends it with si_code SI_USER.
             let data = self.read_jit_data()?;
             let at = self.recovered_stop(seam.sig, 0, 0, regs.rip, &regs, &data);
-            let mut report = self.arrival_report.borrow_mut();
+            let mut report = self.seams.arrival_report.borrow_mut();
             report.hits += 1;
             report.rf_at_hits.push(regs.eflags & RFLAGS_RF != 0);
             report.hit_stops.push(SeamHit {
@@ -2872,11 +2941,9 @@ impl RemoteExecutable {
                     regs.eflags &= !RFLAGS_RF;
                     set_regs(t, &regs)?;
                 }
-                // SAFETY: signalling this tracer's own traced,
-                // stopped, unreaped child.
-                if unsafe { libc::kill(self.guard.pid, seam.sig) } != 0 {
-                    return Err(remote_err("arrival seam signal"));
-                }
+                // This tracer's own traced, stopped, unreaped child
+                // (the call lives in `remote/seams.rs`).
+                seams::send_signal(t.pid(), seam.sig).map_err(seam_err("arrival seam signal"))?;
                 report.sent = true;
             }
             drop(report);
@@ -2893,7 +2960,8 @@ impl RemoteExecutable {
         gen_pc: u64,
         recovered: &crate::recovery::RecoveredStop,
     ) {
-        self.arrival_report
+        self.seams
+            .arrival_report
             .borrow_mut()
             .deliveries
             .push(SeamDelivery {
@@ -2916,7 +2984,7 @@ impl RemoteExecutable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|w| w.0 == self.guard.pid)
+            .filter(|w| w.0 == self.guard.tracee.pid())
             .map(|w| (w.1, w.2))
             .collect()
     }
@@ -2953,18 +3021,18 @@ impl RemoteExecutable {
         let mut step_state = state;
         reg.set(&mut step_state, staged);
         #[cfg(feature = "test-seams")]
-        if let Some(sig) = self.pre_redirected_step_signal.take() {
-            // SAFETY: signalling this tracer's own traced child.
-            if unsafe { libc::kill(self.guard.pid, sig) } != 0 {
+        if let Some(sig) = self.seams.pre_redirected_step_signal.take() {
+            // This tracer's own traced child (`remote/seams.rs`).
+            if let Err(errno) = seams::send_signal(self.guard.tracee.pid(), sig) {
                 // Cleanup first: the staged bytes never stay.
                 write_mem(&self.guard.tracee, self.scratch_addr(), saved)?;
-                return Err(remote_err("test pre-step signal").into());
+                return Err(seam_err("test pre-step signal")(errno).into());
             }
         }
         let stepped = self.step_syscall(step_state, pc, data);
         let restored = write_mem(&self.guard.tracee, self.scratch_addr(), saved);
         #[cfg(feature = "test-seams")]
-        let restored = if self.fail_scratch_restore
+        let restored = if self.seams.fail_scratch_restore
             && matches!(stepped, Ok(Stepped::EntryInterrupted { .. }))
         {
             Err(remote_err("test forced restore failure"))
@@ -2972,10 +3040,11 @@ impl RemoteExecutable {
             restored
         };
         #[cfg(feature = "test-seams")]
-        if self.scratch_canary.is_some() {
+        if self.seams.scratch_canary.is_some() {
             let mut back = vec![0u8; saved.len()];
             if read_mem(&self.guard.tracee, self.scratch_addr(), &mut back).is_ok() {
-                self.arrival_report
+                self.seams
+                    .arrival_report
                     .borrow_mut()
                     .scratch_after_cleanup
                     .push(back);
@@ -3167,8 +3236,9 @@ impl RemoteExecutable {
         self.retranslations
     }
 
-    /// Test seam: `/proc/<pid>/mem` write calls made by P1b.1
-    /// installs. `tracer_writes_for_test` records only `write_mem`.
+    /// Test seam: code writes (the tracee's `write_code`, by default a
+    /// `/proc/<pid>/mem` write) made by P1b.1 installs.
+    /// `tracer_writes_for_test` records only `write_mem`.
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn proc_mem_writes(&self) -> u64 {
@@ -3187,20 +3257,25 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn force_install_failure_after(&self, bytes: usize) {
-        self.install_failure_after.set(Some(bytes));
+        self.seams.install_failure_after.set(Some(bytes));
     }
 
     /// The P1b.1 install, remote: write `code` over the arena's code
-    /// region through `/proc/<pid>/mem`, a FOLL_FORCE write by the
-    /// tracer (no tracee instruction, no protection change: the vma
-    /// stays r-x), then `0xCC` up to `old_len` when the new image is
-    /// shorter, so a stray jump past it traps. The signal-entry stub
-    /// at the arena tail is never written (the caller's cap). A short
-    /// write is retried for the rest. A failure refuses `CodeInstall`
-    /// "/proc mem write" with the errno and, if any byte was already
-    /// written, POISONS the executable (the arena may be torn).
+    /// region through the tracee's `write_code` (by default a
+    /// FOLL_FORCE `/proc/<pid>/mem` write by the tracer: no tracee
+    /// instruction, no protection change, the vma stays r-x), then
+    /// `0xCC` up to `old_len` when the new image is shorter, so a stray
+    /// jump past it traps. The signal-entry stub at the arena tail is
+    /// never written (the caller's cap). Each `write_code` call is
+    /// counted in `proc_mem_writes`, and writes the whole image, or
+    /// under the failure seam the part up to its limit. A failure
+    /// refuses `CodeInstall` "/proc mem write" with the errno. A
+    /// `write_code` failure always POISONS the executable: the call
+    /// writes all or fails and cannot say how much it wrote, so any
+    /// failure may have torn the arena (fail closed). The failure
+    /// seam fires before a call, so it poisons only if an earlier
+    /// call already wrote part of the image.
     fn install_remote(&self, code: &[u8], old_len: usize, src: u64) -> Result<(), Refuse> {
-        use std::os::unix::fs::FileExt;
         let fail = |errno: i32| Refuse::CodeInstall {
             src_pc: src,
             reason: "/proc mem write",
@@ -3210,12 +3285,8 @@ impl RemoteExecutable {
         if image.len() < old_len {
             image.resize(old_len, 0xcc);
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(format!("/proc/{}/mem", self.guard.pid))
-            .map_err(|e| fail(e.raw_os_error().unwrap_or(0)))?;
         #[cfg(feature = "test-seams")]
-        let limit = self.install_failure_after.take();
+        let limit = self.seams.install_failure_after.take();
         let mut done = 0usize;
         while done < image.len() {
             #[cfg(feature = "test-seams")]
@@ -3233,20 +3304,14 @@ impl RemoteExecutable {
             let end = image.len();
             let at = self.info.arena_base + done as u64;
             self.proc_mem_writes.set(self.proc_mem_writes.get() + 1);
-            match file.write_at(&image[done..end], at) {
-                Ok(n) if n > 0 => done += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                other => {
-                    if done > 0 {
-                        self.poisoned.set(true);
-                    }
-                    let errno = match other {
-                        Err(e) => e.raw_os_error().unwrap_or(0),
-                        Ok(_) => libc::EIO,
-                    };
-                    return Err(fail(errno));
-                }
+            if let Err(Errno(errno)) = self.guard.tracee.write_code(at, &image[done..end]) {
+                // Fail closed: a failed call may have written part of
+                // its range, so the arena may be torn even when
+                // `done == 0`.
+                self.poisoned.set(true);
+                return Err(fail(errno));
             }
+            done = end;
         }
         Ok(())
     }
@@ -3318,19 +3383,29 @@ impl RemoteExecutable {
             .and_then(|(_, b)| b.term.as_ref())
             .filter(|i| i.pc == src)
             .ok_or_else(unresolved)?;
-        let tracee = self.guard.tracee;
+        let tracee = &self.guard.tracee;
+        // `resolve` makes a single read and stops at its first failure,
+        // so the refusal kept here is exactly the failing read's.
+        let mut failed: Option<Refuse> = None;
         let mut read = |a: u64| {
             let mut buf = [0u8; 8];
-            read_mem(&tracee, a, &mut buf)
-                .ok()
-                .map(|()| u64::from_le_bytes(buf))
+            match read_mem(tracee, a, &mut buf) {
+                Ok(()) => Some(u64::from_le_bytes(buf)),
+                Err(e) => {
+                    failed = Some(e);
+                    None
+                }
+            }
         };
         let resolved =
             crate::indirect::resolve(&insn.instruction, insn.pc, insn.len, state, &mut read);
         let r = match resolved {
             Ok(r) => r,
             Err(ResolveError::Unsupported) => return Err(unresolved()),
-            Err(ResolveError::ReadFault { addr }) => return Err(IndirectStop::Fault { addr }),
+            // EFAULT: an unmapped operand faults natively too (a guest
+            // fault). Any other errno is the tracer's failure, refused by
+            // name, never reported as a guest SIGSEGV.
+            Err(ResolveError::ReadFault { addr }) => return Err(indirect_read_fault(failed, addr)),
             Err(ResolveError::AddressSize32) => {
                 let bytes = self
                     .region
@@ -3379,13 +3454,35 @@ impl RemoteExecutable {
         let mut next = *state;
         if r.kind == IndirectKind::Call {
             let slot = state.rsp.wrapping_sub(8);
-            if write_mem(&self.guard.tracee, slot, &r.next_ip.to_le_bytes()).is_err() {
-                return Err(IndirectStop::Fault { addr: slot });
+            if let Err(e) = write_mem(&self.guard.tracee, slot, &r.next_ip.to_le_bytes()) {
+                // EFAULT: an unwritable push slot faults natively too.
+                // Any other errno is refused by name.
+                return Err(
+                    match mem_err(e, "indirect push: write the return address") {
+                        MemErr::Fault => IndirectStop::Fault { addr: slot },
+                        MemErr::Refuse(r) => IndirectStop::Refuse(r),
+                    },
+                );
             }
             next.rsp = slot;
         }
         next.rip = r.target;
         Ok(next)
+    }
+
+    /// The RETURN exit's read of the return slot at `rsp`:
+    /// `Ok(Some(target))`; `Ok(None)` for EFAULT, an unmapped slot that
+    /// faults natively too (the caller raises the guest fault); and the
+    /// named refusal for any other errno, never a guest fault.
+    fn read_return_slot(&self, rsp: u64) -> Result<Option<u64>, Refuse> {
+        let mut buf = [0u8; 8];
+        match read_mem(&self.guard.tracee, rsp, &mut buf) {
+            Ok(()) => Ok(Some(u64::from_ne_bytes(buf))),
+            Err(e) => match mem_err(e, "return exit: read the return address") {
+                MemErr::Fault => Ok(None),
+                MemErr::Refuse(r) => Err(r),
+            },
+        }
     }
 
     /// Test seam: `PTRACE_SINGLESTEP` requests since the last
@@ -3405,6 +3502,14 @@ impl RemoteExecutable {
     #[doc(hidden)]
     pub fn breakpoint_steps_for_test(&self) -> u64 {
         self.breakpoint_steps.get()
+    }
+
+    /// Original-step attempts since the last reset (W1 I11), in
+    /// every build: the production count that classifies a
+    /// landing as `landed.stepped`. Unlike `breakpoint_steps_for_test`
+    /// it counts each attempt, refused or interrupted ones included.
+    pub fn original_step_attempts(&self) -> u64 {
+        self.original_step_attempts.get()
     }
 
     /// The remote mirror of `Executable::run_budgeted`: run until
@@ -3429,6 +3534,7 @@ impl RemoteExecutable {
         }
         self.single_steps.set(0);
         self.breakpoint_steps.set(0);
+        self.original_step_attempts.set(0);
         self.budget_run = Some(BudgetRun::new(target));
         let r = self.run(state, return_sentinel);
         let run = self.budget_run.take().unwrap_or_default();
@@ -3462,7 +3568,7 @@ impl RemoteExecutable {
     /// takes blocking from `SigBlk`, never from the mirror, so a
     /// running handler's `sa_mask` and its own signal count).
     fn pending_and_blocked(&self) -> Result<(Vec<i32>, u64), Refuse> {
-        let masks = read_status_masks(self.guard.pid)?;
+        let masks = read_status_masks(self.guard.tracee.pid())?;
         let pending = crate::exec::async_signal_range()
             .filter(|&sig| masks.pending & (1u64 << (sig - 1)) != 0)
             .collect();
@@ -3910,7 +4016,7 @@ impl RemoteExecutable {
         }
         // The kernel restored the pre-delivery mask from the
         // frame; re-mirror it from authoritative readback.
-        let mask = read_sigblk(self.guard.pid)?;
+        let mask = read_sigblk(self.guard.tracee.pid())?;
         registry.set_mask(mask);
         Ok((resume, gen_override))
     }
@@ -3973,6 +4079,12 @@ impl RemoteExecutable {
     /// asynchronous signal-delivery stop before the instruction ran
     /// (I1-H H2b, W3).
     ///
+    /// This is the engine's ONE original-step path (W1 I11):
+    /// `original_step_attempts` counts each attempt here, in
+    /// every build, after the plant and before the resume request (a
+    /// resume that fails is counted too). The source guard pins the
+    /// plant call at exactly one site, this one.
+    ///
     /// Provenance guard for `Interrupted`, all three of:
     /// (g1) the stop's RIP is `pc`; (g2) every GPR equals the
     /// recorded copy; (g3) RFLAGS equals the recorded copy
@@ -4027,11 +4139,14 @@ impl RemoteExecutable {
         // so its stop is the guarded pre-step stop.
         #[cfg(feature = "test-seams")]
         if let Some(sig) = self.take_step_plan_signal(StepKind::Cpuid) {
-            // SAFETY: signalling this tracer's own traced child.
-            if unsafe { libc::kill(self.guard.pid, sig) } != 0 {
-                return Err(remote_err("test pre-original-step signal").into());
-            }
+            // This tracer's own traced child (`remote/seams.rs`).
+            seams::send_signal(self.guard.tracee.pid(), sig)
+                .map_err(seam_err("test pre-original-step signal"))?;
         }
+        // W1 I11: the attempt is counted before the resume
+        // request, so a resume that fails is counted too.
+        self.original_step_attempts
+            .set(self.original_step_attempts.get() + 1);
         self.guard.tracee.cont(0).map_err(seam_err("PTRACE_CONT"))?;
         let status = wait_stop(&self.guard.tracee)?;
         if !libc::WIFSTOPPED(status) {
@@ -4099,8 +4214,8 @@ impl RemoteExecutable {
     /// the front entry is marked attempted.
     #[cfg(feature = "test-seams")]
     fn take_step_plan_signal(&self, kind: StepKind) -> Option<i32> {
-        let depth = self.seam_depth.get();
-        let mut plans = self.step_plans.borrow_mut();
+        let depth = self.seams.seam_depth.get();
+        let mut plans = self.seams.step_plans.borrow_mut();
         let plan = plans
             .iter_mut()
             .find(|p| p.kind == kind && p.depth == depth)?;
@@ -4119,8 +4234,8 @@ impl RemoteExecutable {
     /// made progress, so its plan moves to the next step.
     #[cfg(feature = "test-seams")]
     fn step_plan_progress(&self, kind: StepKind) {
-        let depth = self.seam_depth.get();
-        for p in self.step_plans.borrow_mut().iter_mut() {
+        let depth = self.seams.seam_depth.get();
+        for p in self.seams.step_plans.borrow_mut().iter_mut() {
             if p.kind == kind && p.depth == depth {
                 p.per_step.pop_front();
                 p.attempted = false;
@@ -4134,7 +4249,7 @@ impl RemoteExecutable {
     /// is independent of the production counters.
     #[cfg(feature = "test-seams")]
     fn plans_on_frame_pop(&self, depth: usize) {
-        for p in self.step_plans.borrow_mut().iter_mut() {
+        for p in self.seams.step_plans.borrow_mut().iter_mut() {
             if p.depth > depth && p.attempted {
                 p.per_step.pop_front();
                 p.attempted = false;
@@ -4146,23 +4261,22 @@ impl RemoteExecutable {
     /// this SYSCALL-arm enter stop at the current depth, if any.
     #[cfg(feature = "test-seams")]
     fn enter_stop_signal(&self) -> Result<(), Refuse> {
-        let depth = self.seam_depth.get();
+        let depth = self.seams.seam_depth.get();
         let index = {
-            let mut seen = self.enter_stops.borrow_mut();
+            let mut seen = self.seams.enter_stops.borrow_mut();
             if seen.len() <= depth {
                 seen.resize(depth + 1, 0);
             }
             seen[depth] += 1;
             seen[depth] - 1
         };
-        let mut planned = self.enter_stop_signals.borrow_mut();
+        let mut planned = self.seams.enter_stop_signals.borrow_mut();
         if let Some(at) = planned.iter().position(|e| e.0 == depth && e.1 == index) {
             let (_, _, sig) = planned.remove(at);
-            // SAFETY: tkill to this tracer's own traced (single-threaded) child.
-            let rc = unsafe { libc::syscall(libc::SYS_tkill, self.guard.pid, sig) };
-            if rc != 0 {
-                return Err(remote_err("test enter-stop signal"));
-            }
+            // This tracer's own traced (single-threaded) child
+            // (`remote/seams.rs`).
+            seams::send_thread_signal(self.guard.tracee.pid(), sig)
+                .map_err(seam_err("test enter-stop signal"))?;
         }
         Ok(())
     }
@@ -4170,7 +4284,7 @@ impl RemoteExecutable {
     /// Test seam (I1-H H2d): record one delivery in the log.
     #[cfg(feature = "test-seams")]
     fn log_delivery(&self, class: DeliveryClass, signum: i32, src_pc: u64, raw_rax: u64) {
-        let mut report = self.arrival_report.borrow_mut();
+        let mut report = self.seams.arrival_report.borrow_mut();
         let sigaction_finishes = report.sigaction_finishes;
         report.delivery_log.push(DeliveryRecord {
             class,
@@ -4185,7 +4299,8 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn plan_unsent_for_test(&self) -> u64 {
-        self.step_plans
+        self.seams
+            .step_plans
             .borrow()
             .iter()
             .flat_map(|p| p.per_step.iter())
@@ -4198,7 +4313,7 @@ impl RemoteExecutable {
     /// is compared against, or the recorded pre-step copy.
     #[cfg(feature = "test-seams")]
     fn perturb_w3_guard(&self, pc: u64, mut recorded: GuestState) -> (u64, GuestState) {
-        match self.w3_guard_perturb {
+        match self.seams.w3_guard_perturb {
             Some(W3Perturb::Pc) => return (pc ^ 1, recorded),
             Some(W3Perturb::Gpr) => recorded.rbx ^= 1,
             Some(W3Perturb::Rflags) => recorded.rflags ^= 1,
@@ -4212,7 +4327,7 @@ impl RemoteExecutable {
     #[cfg(feature = "test-seams")]
     fn perturb_w3s_guard(&self, pc: u64, recorded: GuestState) -> (u64, GuestState, u64) {
         let (pc, recorded) = self.perturb_w3_guard(pc, recorded);
-        let orig_rax = if self.w3_guard_perturb == Some(W3Perturb::OrigRax) {
+        let orig_rax = if self.seams.w3_guard_perturb == Some(W3Perturb::OrigRax) {
             u64::MAX ^ 1
         } else {
             u64::MAX
@@ -4302,10 +4417,9 @@ impl RemoteExecutable {
         let recorded = state;
         #[cfg(feature = "test-seams")]
         if let Some(sig) = self.take_step_plan_signal(StepKind::Syscall) {
-            // SAFETY: signalling this tracer's own traced child.
-            if unsafe { libc::kill(self.guard.pid, sig) } != 0 {
-                return Err(remote_err("test pre-syscall-step signal").into());
-            }
+            // This tracer's own traced child (`remote/seams.rs`).
+            seams::send_signal(self.guard.tracee.pid(), sig)
+                .map_err(seam_err("test pre-syscall-step signal"))?;
         }
         for phase in [Phase::SyscallEntry, Phase::SyscallExit] {
             self.guard
@@ -4624,9 +4738,9 @@ impl RemoteExecutable {
         let mut active: Vec<ActiveFrame> = Vec::new();
         let mut pending_gen: Option<u64> = None;
         #[cfg(feature = "test-seams")]
-        let _debug_regs = self.arm_arrival()?;
+        let _debug_regs = Self::arm_arrival(&self.guard.tracee, self.seams.arrival)?;
         #[cfg(feature = "test-seams")]
-        self.enter_stops.borrow_mut().clear();
+        self.seams.enter_stops.borrow_mut().clear();
         loop {
             // The live translation, borrowed afresh each entry: a
             // P1b.1 retranslation replaces it at an INDIRECT exit.
@@ -4679,7 +4793,12 @@ impl RemoteExecutable {
             #[cfg(feature = "test-seams")]
             let status = self.filter_arrival_stops(status)?;
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                self.guard.reaped = true;
+                // The wait above already reaped the guest: release an
+                // owned child with no second kill or reap, which could
+                // reach a reused pid (an attached custody owns none).
+                if let Some(owned) = self.guard.owned.take() {
+                    owned.release_reaped();
+                }
                 return Err(Refuse::RemoteSubstrate {
                     operation: "remote guest ended during run",
                     errno: 0,
@@ -4882,8 +5001,8 @@ impl RemoteExecutable {
             }
             match data.exit_kind {
                 exit_kind::RETURN => {
-                    let mut buf = [0u8; 8];
-                    if read_mem(&self.guard.tracee, state.rsp, &mut buf).is_err() {
+                    let slot = self.read_return_slot(state.rsp)?;
+                    let Some(target) = slot else {
                         state.rip = data.exit_src;
                         let (kind, instructions) = crate::recovery::kind_and_retired(
                             t,
@@ -4902,8 +5021,7 @@ impl RemoteExecutable {
                             branches: data.branch_count,
                             instructions,
                         })));
-                    }
-                    let target = u64::from_ne_bytes(buf);
+                    };
                     // Handler return to the frame restorer is
                     // the sigreturn interception point, proven
                     // by target, exact frame RSP, and a plain
@@ -4924,7 +5042,7 @@ impl RemoteExecutable {
                         #[cfg(feature = "test-seams")]
                         {
                             self.plans_on_frame_pop(active.len());
-                            let mut report = self.arrival_report.borrow_mut();
+                            let mut report = self.seams.arrival_report.borrow_mut();
                             report.poll_exits_after_sigreturn = 0;
                             report.sigreturn_pops += 1;
                         }
@@ -4966,7 +5084,7 @@ impl RemoteExecutable {
                             // by name rather than reset it, which
                             // would hide the bug (lead review).
                             #[cfg(feature = "test-seams")]
-                            let raw_poll = if self.zero_raw_poll_at_restore {
+                            let raw_poll = if self.seams.zero_raw_poll_at_restore {
                                 0
                             } else {
                                 frame.raw_poll
@@ -5048,7 +5166,7 @@ impl RemoteExecutable {
                     }
                     #[cfg(feature = "test-seams")]
                     {
-                        let mut report = self.arrival_report.borrow_mut();
+                        let mut report = self.seams.arrival_report.borrow_mut();
                         report.poll_exits += 1;
                         report.poll_exits_after_sigreturn += 1;
                     }
@@ -5169,7 +5287,7 @@ impl RemoteExecutable {
                         step_retries.resize(d + 1, 0);
                     }
                     #[cfg(feature = "test-seams")]
-                    self.seam_depth.set(d);
+                    self.seams.seam_depth.set(d);
                     let interrupted = if state.rax as u32 == libc::SYS_rt_sigaction as u32 {
                         let step = self.prepare_sigaction_step(&state)?;
                         let stepped = match (step.step_rsi, step.saved_scratch) {
@@ -5245,11 +5363,11 @@ impl RemoteExecutable {
                         match self.step_syscall_or_interrupt(state, data.exit_src, &data)? {
                             Stepped::Done(s) => {
                                 state = s;
-                                let tracee = self.guard.tracee;
+                                let tracee = &self.guard.tracee;
                                 let da = self.data_addr();
                                 Self::reconcile_registry(
                                     &mut self.registry,
-                                    &tracee,
+                                    tracee,
                                     da,
                                     &obs,
                                     data.exit_src,
@@ -5344,7 +5462,7 @@ impl RemoteExecutable {
                         step_retries.resize(d + 1, 0);
                     }
                     #[cfg(feature = "test-seams")]
-                    self.seam_depth.set(d);
+                    self.seams.seam_depth.set(d);
                     match self.step_original(state, data.exit_src, term_len, &data)? {
                         OrigStep::Done(stepped) => {
                             state = stepped;
@@ -5422,12 +5540,13 @@ impl RemoteExecutable {
 /// the caller placed (code RX, data RW), installed with no mailbox.
 /// Test seams only, like every attach entry (`crate::attach`).
 #[cfg(feature = "test-seams")]
-impl RemoteExecutable {
-    /// An executable over an attached tracee. Its guard is born
-    /// `reaped`, so it never kills, reaps or waits on the process,
-    /// which its caller owns. `actions` is the queried signal-action
-    /// mirror (index 0 unused), seeded verbatim, as `spawn` seeds
-    /// its dump; the blocked mask comes from `/proc`, as in `spawn`.
+impl RemoteExecutable<PtraceTracee> {
+    /// An executable over an attached tracee. Its custody owns no
+    /// child (`Custody::attached`), so it never kills, reaps or waits
+    /// on the process, which its caller owns. `actions` is the queried
+    /// signal-action mirror (index 0 unused), seeded verbatim, as
+    /// `spawn` seeds its dump; the blocked mask comes from `/proc`, as
+    /// in `spawn`.
     pub(crate) fn attach_inner(
         tracee: PtraceTracee,
         info: RemoteChildInfo,
@@ -5440,57 +5559,19 @@ impl RemoteExecutable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|w| w.0 != pid);
-        let guard = ChildGuard {
-            child: None,
-            pid,
-            tracee,
-            reaped: true,
-        };
+        let guard = Custody::attached(tracee);
         let mut registry = SignalRegistry {
             actions,
             ..SignalRegistry::default()
         };
         registry.set_mask(read_sigblk(pid)?);
-        Ok(RemoteExecutable {
-            guard,
-            info,
-            translation: None,
-            profile: CountProfile::BranchesAndInstructions,
-            registry,
-            pre_redirected_step_signal: core::cell::Cell::new(None),
-            step_plans: core::cell::RefCell::new(Vec::new()),
-            seam_depth: core::cell::Cell::new(0),
-            enter_stop_signals: core::cell::RefCell::new(Vec::new()),
-            enter_stops: core::cell::RefCell::new(Vec::new()),
-            scratch_canary: None,
-            fail_scratch_restore: false,
-            arrival: None,
-            arrival_report: std::cell::RefCell::new(ArrivalReport::default()),
-            poll_budget: None,
-            nspid_status_override: None,
-            zero_raw_poll_at_restore: false,
-            w3_guard_perturb: None,
-            kgen_seam: core::cell::Cell::new(None),
-            rcb_budget: false,
-            budget_run: None,
-            single_steps: core::cell::Cell::new(0),
-            breakpoint_steps: core::cell::Cell::new(0),
-            expected_breakpoint_serial: core::cell::Cell::new(0),
-            breakpoint_rip_offset: None,
-            skip_breakpoint_restore: false,
-            region: None,
-            entry: 0,
-            roots: BTreeSet::new(),
-            retranslations: 0,
-            proc_mem_writes: core::cell::Cell::new(0),
-            poisoned: core::cell::Cell::new(false),
-            install_failure_after: core::cell::Cell::new(None),
-        })
+        Ok(Self::with_custody(guard, info, registry))
     }
 
     /// The attached prepare: `prepare_inner`'s checks and translation,
-    /// then the code through the P1b.1 `/proc/<pid>/mem` install, then
-    /// the signal-entry stub by its own `/proc/<pid>/mem` write. The
+    /// then the code through the P1b.1 install, then the signal-entry
+    /// stub by its own code write, both through the tracee's
+    /// `write_code` (by default a `/proc/<pid>/mem` write). The
     /// arena is RX, so `write_mem` (`process_vm_writev`) cannot reach
     /// it. No mailbox. One-shot, as `prepare_inner`.
     pub(crate) fn prepare_attached(
@@ -5500,7 +5581,6 @@ impl RemoteExecutable {
         profile: CountProfile,
         rcb_budget: bool,
     ) -> Result<(), Refuse> {
-        use std::os::unix::fs::FileExt;
         if self.translation.is_some() {
             return Err(Refuse::Arch {
                 what: "remote executable already prepared",
@@ -5528,30 +5608,19 @@ impl RemoteExecutable {
         }
         self.install_remote(&translation.code, 0, entry)?;
         // The common signal-entry stub at the reserved tail. A failed
-        // or short write refuses and POISONS, even if no stub byte was
-        // written: the code image above is already installed, so the
-        // arena no longer matches an unprepared executable.
+        // write refuses and POISONS, even if no stub byte was written:
+        // the code image above is already installed, so the arena no
+        // longer matches an unprepared executable.
         let mut stub = [0x90u8; STUB_TAIL];
         stub[0] = 0xcc;
-        let stub_fail = |errno: i32| Refuse::CodeInstall {
-            src_pc: entry,
-            reason: "signal stub /proc mem write",
-            errno,
-        };
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .open(format!("/proc/{}/mem", self.guard.pid))
-            .and_then(|file| file.write_at(&stub, self.signal_stub_addr()));
-        match written {
-            Ok(n) if n == stub.len() => {}
-            Ok(_) => {
-                self.poisoned.set(true);
-                return Err(stub_fail(libc::EIO));
-            }
-            Err(e) => {
-                self.poisoned.set(true);
-                return Err(stub_fail(e.raw_os_error().unwrap_or(0)));
-            }
+        let stub_at = self.signal_stub_addr();
+        if let Err(Errno(errno)) = self.guard.tracee.write_code(stub_at, &stub) {
+            self.poisoned.set(true);
+            return Err(Refuse::CodeInstall {
+                src_pc: entry,
+                reason: "signal stub /proc mem write",
+                errno,
+            });
         }
         self.translation = Some(translation);
         self.profile = profile;
@@ -6327,5 +6396,563 @@ mod tests {
             Err("parse child maps")
         );
         assert_eq!(0x7f00_0000_1000_u64 & !7, 0x7f00_0000_1000);
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    //! W1 custody and the production single-step witness. Nothing here
+    //! spawns, traces, signals or waits on a process: the tracees are
+    //! a pid no process can have and the recording fake.
+
+    use super::*;
+    use crate::remote::checked::SeamState;
+    use crate::tracee::ScriptedTracee;
+
+    /// Above pid_max (at most 2^22): no process has it.
+    const NO_PID: i32 = i32::MAX;
+
+    /// #1: attached custody, as `attach_inner` builds it, owns no
+    /// child, so nothing in it can kill, reap or wait (CONTROL).
+    #[test]
+    fn attached_custody_has_no_owned_child() {
+        let custody = Custody::attached(PtraceTracee::new(NO_PID));
+        assert!(
+            custody.owned.is_none(),
+            "ASSERT[#1:owned] attached custody must own no child"
+        );
+        assert_eq!(
+            custody.tracee.pid(),
+            NO_PID,
+            "ASSERT[#1:tracee] attached custody must keep the tracee it was given"
+        );
+    }
+
+    /// A function whose code lies in this test binary's own private r-xp
+    /// text: the scripted original step's successor, so `plant`'s real
+    /// read of this process's `/proc/<pid>/maps` finds an exact r-xp
+    /// mapping there. Nothing executes or writes at that address: every
+    /// write goes to the scripted tracee's own memory.
+    #[inline(never)]
+    fn text_marker() -> u64 {
+        std::hint::black_box(7)
+    }
+
+    /// The raw wait status of a SIGTRAP signal-delivery stop.
+    const SIGTRAP_STOP: i32 = (libc::SIGTRAP << 8) | 0x7f;
+    /// `si_code` of a kernel-sent SIGTRAP (an int3).
+    const SI_KERNEL_CODE: i32 = 0x80;
+
+    /// A scripted tracee for one original step of a 2-byte instruction
+    /// whose successor is `text_marker`: the stop after `cont` shows the
+    /// int3 trap (RIP = successor + 1, `orig_rax` -1, SIGTRAP from the
+    /// kernel). Returns the tracee, the step's PC and its length.
+    fn scripted_step() -> (ScriptedTracee, u64, usize) {
+        let successor = text_marker as fn() -> u64 as usize as u64;
+        let len = 2usize;
+        let t = ScriptedTracee::new(std::process::id() as i32);
+        t.waits
+            .borrow_mut()
+            .push_back((Ok(SIGTRAP_STOP), Some((successor + 1, u64::MAX))));
+        let mut si = t.siginfo.get();
+        si.si_signo = libc::SIGTRAP;
+        si.si_code = SI_KERNEL_CODE;
+        t.siginfo.set(si);
+        (t, successor - len as u64, len)
+    }
+
+    /// An engine over a borrowed fake, so the test can read the fake's
+    /// log after the engine is dropped.
+    fn engine(t: &ScriptedTracee) -> RemoteExecutable<&ScriptedTracee> {
+        RemoteExecutable::with_custody(
+            Custody::attached(t),
+            RemoteChildInfo::default(),
+            SignalRegistry::default(),
+        )
+    }
+
+    /// One original step through `step_original`.
+    fn step(
+        exe: &RemoteExecutable<&ScriptedTracee>,
+        pc: u64,
+        len: usize,
+    ) -> Result<OrigStep, RunError> {
+        exe.step_original(
+            GuestState::default(),
+            pc,
+            len,
+            &JitData::new(GuestState::default()),
+        )
+    }
+
+    /// #12b: one original step counts exactly one ATTEMPT: the
+    /// count starts at 0, is 1 after the step, the step's resumes are
+    /// exactly one `cont` with signal 0 and no single-step request, the
+    /// int3 and its restore go through the tracee's `write_code`, and a
+    /// step whose resume fails is counted too, while the test-seams
+    /// completion count stays 0 for it.
+    #[test]
+    fn original_step_requests_are_counted() {
+        let (t, pc, len) = scripted_step();
+        let exe = engine(&t);
+        assert_eq!(
+            exe.original_step_attempts(),
+            0,
+            "ASSERT[#12b:start] a new engine has counted no original step"
+        );
+        assert!(
+            matches!(step(&exe, pc, len), Ok(OrigStep::Done(_))),
+            "ASSERT[#12b:complete] the scripted step must complete"
+        );
+        assert_eq!(
+            exe.original_step_attempts(),
+            1,
+            "ASSERT[#12b:count] one original step must count exactly one attempt"
+        );
+        assert!(
+            t.count("cont") == 1 && t.count("single_step") == 0 && t.count("cont_syscall") == 0,
+            "ASSERT[#12b:request] the step's resumes must be exactly one cont and no single step: {:?}",
+            t.requests.borrow()
+        );
+        assert_eq!(
+            *t.resume_signals.borrow(),
+            [0],
+            "ASSERT[#12b:signal] the step must resume with no signal"
+        );
+        assert_eq!(
+            t.count("write_code"),
+            2,
+            "ASSERT[#12b:plant-via-seam] the int3 and its restore must be the tracee's code writes"
+        );
+        drop(exe);
+        let (t2, pc2, len2) = scripted_step();
+        t2.fail("cont", 1, libc::EIO);
+        let exe2 = engine(&t2);
+        assert!(
+            step(&exe2, pc2, len2).is_err(),
+            "ASSERT[#12b:resume-fails] a failed resume must fail the step"
+        );
+        assert_eq!(
+            exe2.original_step_attempts(),
+            1,
+            "ASSERT[#12b:attempt] a step whose resume fails must still count one attempt"
+        );
+        assert_eq!(
+            exe2.breakpoint_steps_for_test(),
+            0,
+            "ASSERT[#12b:separate] the attempt count must stay distinct from the completion count"
+        );
+    }
+
+    /// The provider requests a checked seam has made, `pid` excluded
+    /// (the scripted fake never logs `pid`).
+    fn calls(c: &Checked<ScriptedTracee>) -> usize {
+        c.provider_for_test().requests.borrow().len()
+    }
+
+    /// #12j: after ESRCH, every register, siginfo, debug-register,
+    /// memory and resume call refuses with ESRCH and makes no provider
+    /// request; `wait_stop` still reaches the provider.
+    #[test]
+    fn esrch_is_absorbing() {
+        let t = ScriptedTracee::new(NO_PID);
+        t.fail("get_regs", 1, libc::ESRCH);
+        let c = Checked::new(t);
+        assert_eq!(
+            c.get_regs().err(),
+            Some(Errno(libc::ESRCH)),
+            "ASSERT[#12j:esrch] the provider's ESRCH must reach the caller"
+        );
+        assert_eq!(
+            c.state(),
+            SeamState::Gone,
+            "ASSERT[#12j:gone] ESRCH must move the seam to Gone"
+        );
+        let before = calls(&c);
+        let mut buf = [0u8; 8];
+        let refused = [
+            c.get_regs().err(),
+            c.set_regs(&c.provider_for_test().regs.get()).err(),
+            c.get_siginfo().err(),
+            c.get_debugreg(7).err(),
+            c.set_debugreg(7, 0).err(),
+            c.read_mem(0x1000, &mut buf).err(),
+            c.write_mem(0x1000, &buf).err(),
+            c.write_code(0x1000, &buf).err(),
+            c.cont(0).err(),
+            c.cont_syscall(0).err(),
+        ];
+        assert!(
+            refused.iter().all(|e| *e == Some(Errno(libc::ESRCH))) && calls(&c) == before,
+            "ASSERT[#12j:absorbing] after ESRCH every ordinary call must refuse with ESRCH and no request: {refused:?}"
+        );
+        c.provider_for_test()
+            .waits
+            .borrow_mut()
+            .push_back((Ok(0), None));
+        assert!(
+            c.wait_stop().is_ok(),
+            "ASSERT[#12j:wait-open] wait_stop must stay open after ESRCH"
+        );
+        assert_eq!(
+            calls(&c),
+            before + 1,
+            "ASSERT[#12j:wait-reaches] the wait must reach the provider"
+        );
+    }
+
+    /// #12k: EPERM from a stop-dependent call quarantines register,
+    /// siginfo, debug-register, memory and resume calls until a wait
+    /// observes a new stop; a memory call's own EPERM or EACCES starts
+    /// no quarantine; and an original step whose register
+    /// write is refused makes no wait.
+    #[test]
+    fn eperm_quarantines_stop_dependent_calls_until_a_new_stop() {
+        let t = ScriptedTracee::new(NO_PID);
+        t.fail("set_regs", 1, libc::EPERM);
+        let c = Checked::new(t);
+        let regs = c.provider_for_test().regs.get();
+        assert_eq!(
+            c.set_regs(&regs).err(),
+            Some(Errno(libc::EPERM)),
+            "ASSERT[#12k:eperm] the provider's EPERM must reach the caller"
+        );
+        let before = calls(&c);
+        let mut buf = [0u8; 8];
+        let refused = [
+            c.get_regs().err(),
+            c.get_siginfo().err(),
+            c.read_mem(0x1000, &mut buf).err(),
+            c.write_code(0x1000, &buf).err(),
+            c.cont(0).err(),
+        ];
+        assert!(
+            refused.iter().all(|e| *e == Some(Errno(libc::EPERM))) && calls(&c) == before,
+            "ASSERT[#12k:quarantine] a quarantined seam must refuse with EPERM and no request: {refused:?}"
+        );
+        c.provider_for_test()
+            .waits
+            .borrow_mut()
+            .push_back((Ok(SIGTRAP_STOP), None));
+        assert!(
+            c.wait_stop().is_ok() && c.get_regs().is_ok() && c.state() == SeamState::Live,
+            "ASSERT[#12k:exit] a new stop must lift the quarantine"
+        );
+        for (request, errno) in [
+            ("read_mem", libc::EPERM),
+            ("write_mem", libc::EPERM),
+            ("write_code", libc::EACCES),
+        ] {
+            let t = ScriptedTracee::new(NO_PID);
+            t.fail(request, 1, errno);
+            let c = Checked::new(t);
+            let r = match request {
+                "read_mem" => c.read_mem(0x1000, &mut buf),
+                "write_mem" => c.write_mem(0x1000, &buf),
+                _ => c.write_code(0x1000, &buf),
+            };
+            assert_eq!(
+                r.err(),
+                Some(Errno(errno)),
+                "ASSERT[#12k:memory-errno] {request} must return its own errno {errno}"
+            );
+            assert!(
+                c.state() == SeamState::Live && c.get_regs().is_ok(),
+                "ASSERT[#12k:memory-not-quarantined] {request}'s own errno {errno} must start no quarantine"
+            );
+        }
+        let (t, pc, len) = scripted_step();
+        t.fail("set_regs", 1, libc::EPERM);
+        let exe = engine(&t);
+        assert!(
+            step(&exe, pc, len).is_err(),
+            "ASSERT[#12k:step-fails] a refused register write must fail the step"
+        );
+        assert_eq!(
+            t.count("wait_stop"),
+            0,
+            "ASSERT[#12k:no-wait] the engine must never wait inside a quarantine"
+        );
+    }
+
+    /// #12l: a wait whose outcome was lost leaves the wait custody
+    /// unknown, and the next wait refuses with no provider request.
+    #[test]
+    fn wait_refuses_when_wait_custody_is_unknown() {
+        let t = ScriptedTracee::new(NO_PID);
+        t.waits.borrow_mut().push_back((Err(libc::EINVAL), None));
+        let c = Checked::new(t);
+        assert!(
+            c.wait_stop().is_err(),
+            "ASSERT[#12l:lost] a wait that fails must report its error"
+        );
+        assert_eq!(
+            c.state(),
+            SeamState::WaitUnknown,
+            "ASSERT[#12l:unknown] a lost wait outcome must leave the wait custody unknown"
+        );
+        let before = calls(&c);
+        assert!(
+            c.wait_stop() == Err(Errno(libc::EIO)) && calls(&c) == before,
+            "ASSERT[#12l:no-wait] an unknown wait custody must refuse the next wait with no request"
+        );
+    }
+
+    /// #12m2: ECHILD from the engine's wait retires the custody. Inside
+    /// an original step, the armed breakpoint scope then poisons the
+    /// executable instead of writing to a pid that may be reused, and
+    /// every later call, `wait_stop` included, refuses with no request.
+    #[test]
+    fn echild_from_wait_stop_retires_the_custody() {
+        let (t, pc, len) = scripted_step();
+        t.waits.borrow_mut().clear();
+        t.waits.borrow_mut().push_back((Err(libc::ECHILD), None));
+        let exe = engine(&t);
+        assert!(
+            step(&exe, pc, len).is_err(),
+            "ASSERT[#12m2:step-fails] a wait that returns ECHILD must fail the step"
+        );
+        assert_eq!(
+            exe.guard.tracee.state(),
+            SeamState::Retired,
+            "ASSERT[#12m2:retired] ECHILD from wait_stop must retire the custody"
+        );
+        assert!(
+            exe.poisoned.get() && t.count("write_code") == 1,
+            "ASSERT[#12m2:scope-poisons] the armed scope must poison with no restore write: {:?}",
+            t.requests.borrow()
+        );
+        let before = t.requests.borrow().len();
+        let mut buf = [0u8; 8];
+        let refused = [
+            exe.guard.tracee.wait_stop().err(),
+            exe.guard.tracee.read_mem(0x1000, &mut buf).err(),
+            exe.guard.tracee.write_code(0x1000, &buf).err(),
+            exe.guard.tracee.cont(0).err(),
+        ];
+        assert!(
+            refused.iter().all(|e| *e == Some(Errno(libc::ESRCH)))
+                && t.requests.borrow().len() == before,
+            "ASSERT[#12m2:no-call] a retired custody must refuse every call with no request: {refused:?}"
+        );
+        assert!(
+            exe.guard.tracee.wait_stop() == Err(Errno(libc::ESRCH))
+                && exe.guard.tracee.state() == SeamState::Retired,
+            "ASSERT[#12m2:still-retired] a retired custody has no outgoing edge"
+        );
+    }
+
+    /// #12r: dropping an attached engine makes no request of its thread:
+    /// no resume and no wait (kill and detach are structural, guard #2).
+    #[test]
+    fn attached_drop_makes_no_resume_wait_or_kill() {
+        let t = ScriptedTracee::new(NO_PID);
+        drop(engine(&t));
+        assert!(
+            t.requests.borrow().is_empty(),
+            "ASSERT[#12r:no-request] an attached engine's drop must make no request: {:?}",
+            t.requests.borrow()
+        );
+    }
+
+    /// #12s: a code write the kernel denies (EACCES at the `/proc/<pid>/mem`
+    /// open) refuses the original step by name with no resume and leaves
+    /// the custody Live (case A); when the restore is denied too, the
+    /// plant is torn, the executable is poisoned, and the refusal is the
+    /// restore's (case B).
+    #[test]
+    fn memory_eperm_refuses_the_step_by_name() {
+        let (t, pc, len) = scripted_step();
+        t.fail("write_code", 1, libc::EACCES);
+        let exe = engine(&t);
+        let r = step(&exe, pc, len).err();
+        assert!(
+            matches!(&r, Some(RunError::Refuse(Refuse::RemoteSubstrate { operation, errno }))
+                if *operation == "native step breakpoint write failed" && *errno == libc::EACCES),
+            "ASSERT[#12s:named] a denied int3 write must refuse by name with its errno: {r:?}"
+        );
+        assert_eq!(
+            t.count("cont"),
+            0,
+            "ASSERT[#12s:no-continue] the step must not resume"
+        );
+        assert_eq!(
+            exe.guard.tracee.state(),
+            SeamState::Live,
+            "ASSERT[#12s:state-live] a memory denial must not change the custody state"
+        );
+        drop(exe);
+        let (t2, pc2, len2) = scripted_step();
+        t2.fail("write_code", 1, libc::EACCES);
+        t2.fail("write_code", 2, libc::EACCES);
+        let exe2 = engine(&t2);
+        let r2 = step(&exe2, pc2, len2).err();
+        assert!(
+            exe2.poisoned.get()
+                && matches!(&r2, Some(RunError::Refuse(Refuse::RemoteSubstrate { operation, .. }))
+                    if *operation == "breakpoint restore failed"),
+            "ASSERT[#12s:torn-poisons] a denied restore must poison and refuse by name: {r2:?}"
+        );
+    }
+
+    /// #12t: a successful emulated sigaction whose `oldact` cannot be
+    /// written refuses by name, never continues as if written.
+    #[test]
+    fn sigaction_finish_refuses_when_oldact_cannot_be_written() {
+        let t = ScriptedTracee::new(NO_PID);
+        t.fail("write_mem", 1, libc::EPERM);
+        let exe = engine(&t);
+        let step = SigactionStep {
+            sig: libc::SIGUSR1,
+            oldact_addr: 0x7000_0000,
+            prev_visible: GuestAction {
+                handler: 0x4000,
+                ..GuestAction::default()
+            },
+            requested: None,
+            step_rsi: None,
+            saved_scratch: None,
+        };
+        let mut registry = SignalRegistry::default();
+        assert_eq!(
+            exe.finish_sigaction_step(&mut registry, &step, 0, 0),
+            Err(Refuse::RemoteSubstrate {
+                operation: "sigaction finish: write the guest's old action",
+                errno: libc::EPERM,
+            }),
+            "ASSERT[#12t:named] an unwritable oldact must refuse by name"
+        );
+    }
+
+    /// #12u: the sigaction pre-step's read of the new action refuses a
+    /// tracer failure by name before anything resumes, and keeps the
+    /// native-faithful result for EFAULT; `mem_err` classifies each errno.
+    #[test]
+    fn sigaction_prestep_refuses_a_tracer_read_failure_by_name() {
+        let state = GuestState {
+            rdi: libc::SIGUSR1 as u64,
+            rsi: 0x7000_0000,
+            ..GuestState::default()
+        };
+        let t = ScriptedTracee::new(NO_PID);
+        t.fail("read_mem", 1, libc::EPERM);
+        let exe = engine(&t);
+        assert!(
+            matches!(exe.prepare_sigaction_step(&state), Err(Refuse::RemoteSubstrate { operation, errno })
+                if operation == "sigaction pre-step: read the guest's new action" && errno == libc::EPERM),
+            "ASSERT[#12u:named] a tracer read failure must refuse by name"
+        );
+        assert!(
+            t.count("cont") == 0 && t.count("cont_syscall") == 0,
+            "ASSERT[#12u:no-resume] nothing may resume before the refusal"
+        );
+        let t2 = ScriptedTracee::new(NO_PID);
+        t2.fail("read_mem", 1, libc::EFAULT);
+        let exe2 = engine(&t2);
+        assert!(
+            matches!(
+                exe2.prepare_sigaction_step(&state),
+                Ok(SigactionStep {
+                    requested: None,
+                    ..
+                })
+            ),
+            "ASSERT[#12u:efault-native] an unmapped act must keep the unmirrored native result"
+        );
+        let substrate = |errno| Refuse::RemoteSubstrate {
+            operation: "process_vm_readv",
+            errno,
+        };
+        for errno in [libc::ESRCH, libc::EPERM, libc::EACCES, libc::EIO] {
+            assert_eq!(
+                mem_err(substrate(errno), "op"),
+                MemErr::Refuse(Refuse::RemoteSubstrate {
+                    operation: "op",
+                    errno
+                }),
+                "ASSERT[#12u:classify] errno {errno} must be refused by name"
+            );
+        }
+        assert_eq!(
+            mem_err(substrate(libc::EFAULT), "op"),
+            MemErr::Fault,
+            "ASSERT[#12u:classify] EFAULT is the native fault"
+        );
+    }
+
+    /// #12v: the indirect resolve's read fault and the indirect call's
+    /// push refuse a tracer failure by name, not as a guest SIGSEGV, and
+    /// keep the guest fault for EFAULT.
+    #[test]
+    fn indirect_resolve_and_push_refuse_a_tracer_failure_by_name() {
+        let substrate = |errno| Refuse::RemoteSubstrate {
+            operation: "process_vm_readv",
+            errno,
+        };
+        assert!(
+            matches!(indirect_read_fault(Some(substrate(libc::EPERM)), 0x10), IndirectStop::Refuse(Refuse::RemoteSubstrate { operation, errno })
+                if operation == "indirect resolve: read the branch operand" && errno == libc::EPERM),
+            "ASSERT[#12v:resolve] a tracer read failure in the resolve must refuse by name"
+        );
+        assert!(
+            matches!(
+                indirect_read_fault(Some(substrate(libc::EFAULT)), 0x10),
+                IndirectStop::Fault { addr: 0x10 }
+            ) && matches!(indirect_read_fault(None, 0x10), IndirectStop::Refuse(_)),
+            "ASSERT[#12v:efault-native] EFAULT must stay the guest fault; an unrecorded read must refuse"
+        );
+        let call = Resolved {
+            kind: IndirectKind::Call,
+            target: 0x5000,
+            next_ip: 0x4002,
+        };
+        let state = GuestState {
+            rsp: 0x8000,
+            ..GuestState::default()
+        };
+        let t = ScriptedTracee::new(NO_PID);
+        t.fail("write_mem", 1, libc::EPERM);
+        let exe = engine(&t);
+        assert!(
+            matches!(exe.indirect_push(&state, &call), Err(IndirectStop::Refuse(Refuse::RemoteSubstrate { operation, errno }))
+                if operation == "indirect push: write the return address" && errno == libc::EPERM),
+            "ASSERT[#12v:push] a tracer write failure in the push must refuse by name"
+        );
+        let t2 = ScriptedTracee::new(NO_PID);
+        t2.fail("write_mem", 1, libc::EFAULT);
+        let exe2 = engine(&t2);
+        assert!(
+            matches!(
+                exe2.indirect_push(&state, &call),
+                Err(IndirectStop::Fault { addr: 0x7ff8 })
+            ),
+            "ASSERT[#12v:efault-native] an unwritable push slot must stay the guest fault"
+        );
+    }
+
+    /// #12w: the RETURN exit's read of the return slot refuses a tracer
+    /// failure by name, not as a guest fault, and keeps the guest fault
+    /// for EFAULT.
+    #[test]
+    fn return_exit_refuses_a_tracer_read_failure_by_name() {
+        let t = ScriptedTracee::new(NO_PID);
+        t.fail("read_mem", 1, libc::EPERM);
+        let exe = engine(&t);
+        assert_eq!(
+            exe.read_return_slot(0x8000),
+            Err(Refuse::RemoteSubstrate {
+                operation: "return exit: read the return address",
+                errno: libc::EPERM,
+            }),
+            "ASSERT[#12w:named] a tracer read failure must refuse by name"
+        );
+        let t2 = ScriptedTracee::new(NO_PID);
+        t2.fail("read_mem", 1, libc::EFAULT);
+        let exe2 = engine(&t2);
+        assert_eq!(
+            exe2.read_return_slot(0x8000),
+            Ok(None),
+            "ASSERT[#12w:efault-native] an unmapped slot must stay the guest fault"
+        );
     }
 }
