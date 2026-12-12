@@ -14,6 +14,9 @@ pub struct MappedGuest {
     code_len: usize,
     stack: *mut u8,
     stack_len: usize,
+    /// The PROT_NONE guard pages below and above the stack: the first
+    /// and the last page of the stack's own mapping.
+    guards: [*mut u8; 2],
     pub base: u64,
 }
 
@@ -40,19 +43,44 @@ impl MappedGuest {
                     errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
                 });
             }
+            #[cfg(test)]
+            tests::log_map(p as u64, len);
             Ok(p.cast())
         };
         let code = map(code_len.max(page))?;
-        let stack = map(stack_len)?;
-        // SAFETY: both mappings are RW with the recorded lengths.
+        // The stack sits between two PROT_NONE guard pages of its own
+        // mapping, so neither its first byte nor its one-past-end can be
+        // the edge of another mapping (such as the code region).
+        let stack_map = map(stack_len + 2 * page)?;
+        // SAFETY: the first and the last page of the fresh stack mapping.
+        let guards = unsafe { [stack_map, stack_map.add(page + stack_len)] };
+        // SAFETY: one page into the fresh mapping, past the low guard page.
+        let stack = unsafe { stack_map.add(page) };
+        // From here the guest owns both mappings: each early return below
+        // drops it, and its Drop unmaps both. Each refusal reads errno in
+        // its own expression, before that drop.
+        let guest = MappedGuest {
+            code,
+            code_len: code_len.max(page),
+            stack,
+            stack_len,
+            guards,
+            base: code as u64,
+        };
+        for guard in guards {
+            // SAFETY: one page inside the guest's own stack mapping.
+            if unsafe { protect(guard, page, libc::PROT_NONE) } != 0 {
+                return Err(Refuse::MappingPolicy {
+                    operation: "mprotect guest stack guard",
+                    errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                });
+            }
+        }
+        // SAFETY: the code mapping and the stack's pages between the guards
+        // are RW, with the recorded lengths.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len());
-            if libc::mprotect(
-                code.cast(),
-                code_len.max(page),
-                libc::PROT_READ | libc::PROT_EXEC,
-            ) != 0
-            {
+            if protect(code, code_len.max(page), libc::PROT_READ | libc::PROT_EXEC) != 0 {
                 return Err(Refuse::MappingPolicy {
                     operation: "mprotect guest RX",
                     errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
@@ -61,13 +89,7 @@ impl MappedGuest {
             let top = stack.add(stack_len - 8);
             (top as *mut u64).write(RETURN_SENTINEL);
         }
-        Ok(MappedGuest {
-            code,
-            code_len: code_len.max(page),
-            stack,
-            stack_len,
-            base: code as u64,
-        })
+        Ok(guest)
     }
 
     pub fn region(&self, bytes: &[u8], generation: Generation) -> RegionFacts {
@@ -153,12 +175,42 @@ impl MappedGuest {
     }
 }
 
+/// `mprotect` for a guest's own mappings. Under test, the failure seam
+/// can make the chosen call fail with the kernel's own EINVAL, by passing
+/// an address one byte past the page start.
+///
+/// # Safety
+///
+/// `addr..addr + len` must lie inside one of the caller's own mappings.
+unsafe fn protect(addr: *mut u8, len: usize, prot: libc::c_int) -> libc::c_int {
+    #[cfg(test)]
+    let addr = addr.wrapping_add(usize::from(tests::fail_this_protection()));
+    // SAFETY: the caller's.
+    unsafe { libc::mprotect(addr.cast(), len, prot) }
+}
+
+/// `munmap` for a guest's own mappings. Under test, an armed failure seam
+/// logs each call and its rc.
+///
+/// # Safety
+///
+/// `addr..addr + len` must be a whole mapping the caller owns and no
+/// longer uses.
+unsafe fn unmap(addr: *mut u8, len: usize) {
+    // SAFETY: the caller's.
+    let _rc = unsafe { libc::munmap(addr.cast(), len) };
+    #[cfg(test)]
+    tests::log_unmap(addr as u64, len, _rc);
+}
+
 impl Drop for MappedGuest {
     fn drop(&mut self) {
         // SAFETY: owned mappings from `map`.
         unsafe {
-            libc::munmap(self.code.cast(), self.code_len);
-            libc::munmap(self.stack.cast(), self.stack_len);
+            unmap(self.code, self.code_len);
+            // The stack's mapping starts at its low guard page and holds
+            // one guard page on each side of the stack.
+            unmap(self.guards[0], self.stack_len + 2 * 4096);
         }
     }
 }
@@ -211,5 +263,146 @@ impl Drop for GuardedDst {
         unsafe {
             libc::munmap(self.base.cast(), 8192);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MappedGuest, Refuse};
+    use std::cell::RefCell;
+
+    /// The failure seam's state for one thread, while armed: which
+    /// protection call fails (1-based, counted from arming), and the
+    /// mappings `MappedGuest` made and released.
+    #[derive(Default)]
+    struct Seam {
+        fail_at: u32,
+        calls: u32,
+        mapped: Vec<(u64, usize)>,
+        unmapped: Vec<(u64, usize, i32)>,
+    }
+
+    thread_local! {
+        static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
+    }
+
+    /// Whether the protection call being made is the one the armed seam
+    /// fails. Never true while the seam is not armed.
+    pub(super) fn fail_this_protection() -> bool {
+        SEAM.with_borrow_mut(|seam| {
+            seam.as_mut().is_some_and(|seam| {
+                seam.calls += 1;
+                seam.calls == seam.fail_at
+            })
+        })
+    }
+
+    pub(super) fn log_map(addr: u64, len: usize) {
+        SEAM.with_borrow_mut(|seam| {
+            if let Some(seam) = seam {
+                seam.mapped.push((addr, len));
+            }
+        });
+    }
+
+    pub(super) fn log_unmap(addr: u64, len: usize, rc: i32) {
+        SEAM.with_borrow_mut(|seam| {
+            if let Some(seam) = seam {
+                seam.unmapped.push((addr, len, rc));
+            }
+        });
+    }
+
+    /// Each fallible protection call in `MappedGuest::map` (1: the low
+    /// guard, 2: the high guard, 3: the code's RX), made to fail through
+    /// the seam, refuses by name with the kernel's own errno and releases
+    /// both mappings first: each range mmap returned is unmapped exactly
+    /// once, with rc 0. The seam logs the calls themselves, because a
+    /// released range may be reused by another test's thread before a
+    /// maps read could see it free.
+    #[test]
+    fn a_refused_map_releases_both_mappings() {
+        let outcomes: Vec<_> = (1..=3)
+            .map(|fail_at| {
+                SEAM.set(Some(Seam {
+                    fail_at,
+                    ..Seam::default()
+                }));
+                let refusal = MappedGuest::map(&[0xc3]).err();
+                let seam = SEAM.take().expect("the seam stays armed through map");
+                let mut mapped = seam.mapped;
+                let mut unmapped: Vec<(u64, usize)> = seam
+                    .unmapped
+                    .iter()
+                    .map(|&(addr, len, _)| (addr, len))
+                    .collect();
+                mapped.sort_unstable();
+                unmapped.sort_unstable();
+                let all_rc_zero = seam.unmapped.iter().all(|&(_, _, rc)| rc == 0);
+                (
+                    refusal,
+                    mapped.len(),
+                    unmapped.len(),
+                    mapped == unmapped,
+                    all_rc_zero,
+                )
+            })
+            .collect();
+        let refused = |operation| {
+            Some(Refuse::MappingPolicy {
+                operation,
+                errno: libc::EINVAL,
+            })
+        };
+        assert_eq!(
+            outcomes,
+            [
+                (refused("mprotect guest stack guard"), 2, 2, true, true),
+                (refused("mprotect guest stack guard"), 2, 2, true, true),
+                (refused("mprotect guest RX"), 2, 2, true, true),
+            ],
+            "ASSERT[map-cleanup] a refused map must name its refusal with the kernel's errno and \
+             unmap every range it mapped, once, with rc 0: (refusal, ranges mapped, ranges \
+             unmapped, unmapped == mapped, every rc 0) for protection calls 1, 2 and 3"
+        );
+    }
+
+    /// The permission field ("---p", say) of the line of this process's
+    /// maps that holds `addr`, if any line does. Parsed with std alone,
+    /// so this file still names no other crate module (the O1 oracle's
+    /// module-closure check reads it).
+    fn perms_at(maps: &str, addr: u64) -> Option<&str> {
+        maps.lines().find_map(|line| {
+            let (range, rest) = line.split_once(' ').expect("a maps line has a range");
+            let (start, end) = range.split_once('-').expect("a maps range has a dash");
+            let hex = |s: &str| u64::from_str_radix(s, 16).expect("a maps address is hex");
+            let perms = rest.split(' ').next().expect("a maps line has perms");
+            (hex(start) <= addr && addr < hex(end)).then_some(perms)
+        })
+    }
+
+    /// The pages at the guest stack's two edges, the page just below its
+    /// first byte and the page holding `stack_top() + 8`, are exactly the
+    /// guard pages `MappedGuest::map` recorded, and this process's maps
+    /// show each as "---p" (no access). The pages checked come from the
+    /// harness's own record, never from whatever lies next to the stack,
+    /// so a harness that makes no guard pages fails here.
+    #[test]
+    fn guest_stack_has_a_guard_page_on_each_side() {
+        let guest = MappedGuest::map(&[0xc3]).expect("map a one-byte guest");
+        let [low, high] = guest.guards.map(|guard| guard as u64);
+        assert_eq!(
+            (low, high),
+            (guest.stack as u64 - 4096, guest.stack_top() + 8),
+            "ASSERT[stack-guard:edges] the recorded guard pages must be the page below the \
+             stack's first byte and the page holding stack_top() + 8"
+        );
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read this process's maps");
+        assert_eq!(
+            (perms_at(&maps, low), perms_at(&maps, high)),
+            (Some("---p"), Some("---p")),
+            "ASSERT[stack-guard:prot] the recorded guard pages ({low:#x}, {high:#x}) must each \
+             be mapped with no access"
+        );
     }
 }
