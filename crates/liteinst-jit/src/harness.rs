@@ -43,6 +43,8 @@ impl MappedGuest {
                     errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
                 });
             }
+            #[cfg(test)]
+            tests::log_map(p as u64, len);
             Ok(p.cast())
         };
         let code = map(code_len.max(page))?;
@@ -52,26 +54,33 @@ impl MappedGuest {
         let stack_map = map(stack_len + 2 * page)?;
         // SAFETY: the first and the last page of the fresh stack mapping.
         let guards = unsafe { [stack_map, stack_map.add(page + stack_len)] };
+        // SAFETY: one page into the fresh mapping, past the low guard page.
+        let stack = unsafe { stack_map.add(page) };
+        // From here the guest owns both mappings: each early return below
+        // drops it, and its Drop unmaps both. Each refusal reads errno in
+        // its own expression, before that drop.
+        let guest = MappedGuest {
+            code,
+            code_len: code_len.max(page),
+            stack,
+            stack_len,
+            guards,
+            base: code as u64,
+        };
         for guard in guards {
-            // SAFETY: one page inside the fresh stack mapping.
-            if unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) } != 0 {
+            // SAFETY: one page inside the guest's own stack mapping.
+            if unsafe { protect(guard, page, libc::PROT_NONE) } != 0 {
                 return Err(Refuse::MappingPolicy {
                     operation: "mprotect guest stack guard",
                     errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
                 });
             }
         }
-        // SAFETY: one page into the fresh mapping, past the low guard page.
-        let stack = unsafe { stack_map.add(page) };
-        // SAFETY: both mappings are RW with the recorded lengths.
+        // SAFETY: the code mapping and the stack's pages between the guards
+        // are RW, with the recorded lengths.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len());
-            if libc::mprotect(
-                code.cast(),
-                code_len.max(page),
-                libc::PROT_READ | libc::PROT_EXEC,
-            ) != 0
-            {
+            if protect(code, code_len.max(page), libc::PROT_READ | libc::PROT_EXEC) != 0 {
                 return Err(Refuse::MappingPolicy {
                     operation: "mprotect guest RX",
                     errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
@@ -80,14 +89,7 @@ impl MappedGuest {
             let top = stack.add(stack_len - 8);
             (top as *mut u64).write(RETURN_SENTINEL);
         }
-        Ok(MappedGuest {
-            code,
-            code_len: code_len.max(page),
-            stack,
-            stack_len,
-            guards,
-            base: code as u64,
-        })
+        Ok(guest)
     }
 
     pub fn region(&self, bytes: &[u8], generation: Generation) -> RegionFacts {
@@ -173,14 +175,42 @@ impl MappedGuest {
     }
 }
 
+/// `mprotect` for a guest's own mappings. Under test, the failure seam
+/// can make the chosen call fail with the kernel's own EINVAL, by passing
+/// an address one byte past the page start.
+///
+/// # Safety
+///
+/// `addr..addr + len` must lie inside one of the caller's own mappings.
+unsafe fn protect(addr: *mut u8, len: usize, prot: libc::c_int) -> libc::c_int {
+    #[cfg(test)]
+    let addr = addr.wrapping_add(usize::from(tests::fail_this_protection()));
+    // SAFETY: the caller's.
+    unsafe { libc::mprotect(addr.cast(), len, prot) }
+}
+
+/// `munmap` for a guest's own mappings. Under test, an armed failure seam
+/// logs each call and its rc.
+///
+/// # Safety
+///
+/// `addr..addr + len` must be a whole mapping the caller owns and no
+/// longer uses.
+unsafe fn unmap(addr: *mut u8, len: usize) {
+    // SAFETY: the caller's.
+    let _rc = unsafe { libc::munmap(addr.cast(), len) };
+    #[cfg(test)]
+    tests::log_unmap(addr as u64, len, _rc);
+}
+
 impl Drop for MappedGuest {
     fn drop(&mut self) {
         // SAFETY: owned mappings from `map`.
         unsafe {
-            libc::munmap(self.code.cast(), self.code_len);
+            unmap(self.code, self.code_len);
             // The stack's mapping starts at its low guard page and holds
             // one guard page on each side of the stack.
-            libc::munmap(self.guards[0].cast(), self.stack_len + 2 * 4096);
+            unmap(self.guards[0], self.stack_len + 2 * 4096);
         }
     }
 }
@@ -238,7 +268,104 @@ impl Drop for GuardedDst {
 
 #[cfg(test)]
 mod tests {
-    use super::MappedGuest;
+    use super::{MappedGuest, Refuse};
+    use std::cell::RefCell;
+
+    /// The failure seam's state for one thread, while armed: which
+    /// protection call fails (1-based, counted from arming), and the
+    /// mappings `MappedGuest` made and released.
+    #[derive(Default)]
+    struct Seam {
+        fail_at: u32,
+        calls: u32,
+        mapped: Vec<(u64, usize)>,
+        unmapped: Vec<(u64, usize, i32)>,
+    }
+
+    thread_local! {
+        static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
+    }
+
+    /// Whether the protection call being made is the one the armed seam
+    /// fails. Never true while the seam is not armed.
+    pub(super) fn fail_this_protection() -> bool {
+        SEAM.with_borrow_mut(|seam| {
+            seam.as_mut().is_some_and(|seam| {
+                seam.calls += 1;
+                seam.calls == seam.fail_at
+            })
+        })
+    }
+
+    pub(super) fn log_map(addr: u64, len: usize) {
+        SEAM.with_borrow_mut(|seam| {
+            if let Some(seam) = seam {
+                seam.mapped.push((addr, len));
+            }
+        });
+    }
+
+    pub(super) fn log_unmap(addr: u64, len: usize, rc: i32) {
+        SEAM.with_borrow_mut(|seam| {
+            if let Some(seam) = seam {
+                seam.unmapped.push((addr, len, rc));
+            }
+        });
+    }
+
+    /// Each fallible protection call in `MappedGuest::map` (1: the low
+    /// guard, 2: the high guard, 3: the code's RX), made to fail through
+    /// the seam, refuses by name with the kernel's own errno and releases
+    /// both mappings first: each range mmap returned is unmapped exactly
+    /// once, with rc 0. The seam logs the calls themselves, because a
+    /// released range may be reused by another test's thread before a
+    /// maps read could see it free.
+    #[test]
+    fn a_refused_map_releases_both_mappings() {
+        let outcomes: Vec<_> = (1..=3)
+            .map(|fail_at| {
+                SEAM.set(Some(Seam {
+                    fail_at,
+                    ..Seam::default()
+                }));
+                let refusal = MappedGuest::map(&[0xc3]).err();
+                let seam = SEAM.take().expect("the seam stays armed through map");
+                let mut mapped = seam.mapped;
+                let mut unmapped: Vec<(u64, usize)> = seam
+                    .unmapped
+                    .iter()
+                    .map(|&(addr, len, _)| (addr, len))
+                    .collect();
+                mapped.sort_unstable();
+                unmapped.sort_unstable();
+                let all_rc_zero = seam.unmapped.iter().all(|&(_, _, rc)| rc == 0);
+                (
+                    refusal,
+                    mapped.len(),
+                    unmapped.len(),
+                    mapped == unmapped,
+                    all_rc_zero,
+                )
+            })
+            .collect();
+        let refused = |operation| {
+            Some(Refuse::MappingPolicy {
+                operation,
+                errno: libc::EINVAL,
+            })
+        };
+        assert_eq!(
+            outcomes,
+            [
+                (refused("mprotect guest stack guard"), 2, 2, true, true),
+                (refused("mprotect guest stack guard"), 2, 2, true, true),
+                (refused("mprotect guest RX"), 2, 2, true, true),
+            ],
+            "ASSERT[map-cleanup] a refused map must name its refusal with the kernel's errno and \
+             unmap every range it mapped, once, with rc 0: (refusal, ranges mapped, ranges \
+             unmapped, unmapped == mapped, every rc 0) for protection calls 1, 2 and 3"
+        );
+    }
 
     /// The permission field ("---p", say) of the line of this process's
     /// maps that holds `addr`, if any line does. Parsed with std alone,
