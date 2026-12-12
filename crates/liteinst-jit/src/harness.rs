@@ -14,6 +14,9 @@ pub struct MappedGuest {
     code_len: usize,
     stack: *mut u8,
     stack_len: usize,
+    /// The PROT_NONE guard pages below and above the stack: the first
+    /// and the last page of the stack's own mapping.
+    guards: [*mut u8; 2],
     pub base: u64,
 }
 
@@ -43,7 +46,23 @@ impl MappedGuest {
             Ok(p.cast())
         };
         let code = map(code_len.max(page))?;
-        let stack = map(stack_len)?;
+        // The stack sits between two PROT_NONE guard pages of its own
+        // mapping, so neither its first byte nor its one-past-end can be
+        // the edge of another mapping (such as the code region).
+        let stack_map = map(stack_len + 2 * page)?;
+        // SAFETY: the first and the last page of the fresh stack mapping.
+        let guards = unsafe { [stack_map, stack_map.add(page + stack_len)] };
+        for guard in guards {
+            // SAFETY: one page inside the fresh stack mapping.
+            if unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) } != 0 {
+                return Err(Refuse::MappingPolicy {
+                    operation: "mprotect guest stack guard",
+                    errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                });
+            }
+        }
+        // SAFETY: one page into the fresh mapping, past the low guard page.
+        let stack = unsafe { stack_map.add(page) };
         // SAFETY: both mappings are RW with the recorded lengths.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len());
@@ -66,6 +85,7 @@ impl MappedGuest {
             code_len: code_len.max(page),
             stack,
             stack_len,
+            guards,
             base: code as u64,
         })
     }
@@ -158,7 +178,9 @@ impl Drop for MappedGuest {
         // SAFETY: owned mappings from `map`.
         unsafe {
             libc::munmap(self.code.cast(), self.code_len);
-            libc::munmap(self.stack.cast(), self.stack_len);
+            // The stack's mapping starts at its low guard page and holds
+            // one guard page on each side of the stack.
+            libc::munmap(self.guards[0].cast(), self.stack_len + 2 * 4096);
         }
     }
 }
@@ -211,5 +233,49 @@ impl Drop for GuardedDst {
         unsafe {
             libc::munmap(self.base.cast(), 8192);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MappedGuest;
+
+    /// The permission field ("---p", say) of the line of this process's
+    /// maps that holds `addr`, if any line does. Parsed with std alone,
+    /// so this file still names no other crate module (the O1 oracle's
+    /// module-closure check reads it).
+    fn perms_at(maps: &str, addr: u64) -> Option<&str> {
+        maps.lines().find_map(|line| {
+            let (range, rest) = line.split_once(' ').expect("a maps line has a range");
+            let (start, end) = range.split_once('-').expect("a maps range has a dash");
+            let hex = |s: &str| u64::from_str_radix(s, 16).expect("a maps address is hex");
+            let perms = rest.split(' ').next().expect("a maps line has perms");
+            (hex(start) <= addr && addr < hex(end)).then_some(perms)
+        })
+    }
+
+    /// The pages at the guest stack's two edges, the page just below its
+    /// first byte and the page holding `stack_top() + 8`, are exactly the
+    /// guard pages `MappedGuest::map` recorded, and this process's maps
+    /// show each as "---p" (no access). The pages checked come from the
+    /// harness's own record, never from whatever lies next to the stack,
+    /// so a harness that makes no guard pages fails here.
+    #[test]
+    fn guest_stack_has_a_guard_page_on_each_side() {
+        let guest = MappedGuest::map(&[0xc3]).expect("map a one-byte guest");
+        let [low, high] = guest.guards.map(|guard| guard as u64);
+        assert_eq!(
+            (low, high),
+            (guest.stack as u64 - 4096, guest.stack_top() + 8),
+            "ASSERT[stack-guard:edges] the recorded guard pages must be the page below the \
+             stack's first byte and the page holding stack_top() + 8"
+        );
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read this process's maps");
+        assert_eq!(
+            (perms_at(&maps, low), perms_at(&maps, high)),
+            (Some("---p"), Some("---p")),
+            "ASSERT[stack-guard:prot] the recorded guard pages ({low:#x}, {high:#x}) must each \
+             be mapped with no access"
+        );
     }
 }
